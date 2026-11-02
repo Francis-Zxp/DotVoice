@@ -1,16 +1,16 @@
 ﻿param([switch]$Silent)
 $ErrorActionPreference = 'Stop'
 $target = [IO.Path]::GetFullPath($PSScriptRoot)
-$expected = [IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'Programs\DotVoice'))
+$expected = [IO.Path]::GetFullPath((Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs\DotVoice'))
 if ($target -ne $expected -or !(Test-Path -LiteralPath (Join-Path $target 'installed.json'))) { throw '拒绝移除未知安装目录。' }
-# An elevated DotVoice (兼容管理员权限窗口) hides its path from this non-elevated script: count it too.
-if (Get-Process -Name DotVoice, dotvoice-core -ErrorAction SilentlyContinue | Where-Object { -not $_.Path -or $_.Path.StartsWith($target + '\', [StringComparison]::OrdinalIgnoreCase) }) { throw '请先右键托盘图标退出点声。' }
+# A protected background agent must reach ordered Remove instead of blocking uninstall here.
+# Only a known per-user UI/core blocks before the helper; unknown paths are checked again later.
+if (Get-Process -Name DotVoice, dotvoice-core -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($target + '\', [StringComparison]::OrdinalIgnoreCase) }) { throw '请先右键托盘图标退出点声。' }
 if (!$Silent) {
     Add-Type -AssemblyName System.Windows.Forms
     if ([Windows.Forms.MessageBox]::Show('卸载点声？使用记录将保留在本地，方便以后重新安装。', '卸载点声', 'OKCancel', 'Question') -ne 'OK') { exit 0 }
 }
-# 兼容管理员权限窗口: the elevated logon task "DotVoice (管理员)" goes first when it starts this
-# copy. Deleting it may take one administrator confirmation; without it nothing is removed.
+# Removing the administrator task and protected files uses one DotVoice UAC helper.
 $taskName = 'DotVoice (管理员)'
 $schtasks = Join-Path ([Environment]::SystemDirectory) 'schtasks.exe'
 # Windows PowerShell 5.1 turns redirected stderr of a native command into a terminating error
@@ -18,18 +18,27 @@ $schtasks = Join-Path ([Environment]::SystemDirectory) 'schtasks.exe'
 $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
 $taskXml = (& $schtasks /Query /TN $taskName /XML 2>$null) -join "`n"; $queryExit = $LASTEXITCODE
 $ErrorActionPreference = $prev
+$protected = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'DotVoice'
+$removeAdmin = Test-Path -LiteralPath $protected
 if ($queryExit -eq 0 -and $taskXml) {
     $command = "$(([xml]$taskXml).Task.Actions.Exec.Command)".Trim().Trim('"')
-    if ($command -and [IO.Path]::GetFullPath($command).StartsWith($expected + '\', [StringComparison]::OrdinalIgnoreCase)) {
-        $ErrorActionPreference = 'Continue'; & $schtasks /Delete /TN $taskName /F *> $null; $deleteExit = $LASTEXITCODE; $ErrorActionPreference = $prev
-        if ($deleteExit -ne 0) {
-            try {
-                $elevated = Start-Process -FilePath $schtasks -ArgumentList @('/Delete', '/TN', ('"' + $taskName + '"'), '/F') -Verb RunAs -WindowStyle Hidden -Wait -PassThru
-                if ($elevated.ExitCode -ne 0) { throw "schtasks $($elevated.ExitCode)" }
-            } catch { throw '没有删除管理员启动任务“DotVoice (管理员)”（需要管理员确认），卸载未进行。' }
-        }
-    }
+    if ($command -and ([IO.Path]::GetFullPath($command) -in @((Join-Path $expected 'DotVoice.exe'), (Join-Path $protected 'DotVoice.exe')))) { $removeAdmin = $true }
 }
+if ($removeAdmin) {
+    # This ordinary native control client authenticates the agent, requests core cleanup and waits
+    # for agent exit. Unavailable/old agents are independently checked by the UAC Remove helper.
+    [void](Start-Process -FilePath (Join-Path $target 'DotVoice.exe') -ArgumentList @('--agent-stop') -WindowStyle Hidden -Wait -PassThru)
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    try {
+        $elevated = Start-Process -FilePath (Join-Path $target 'DotVoice.exe') -ArgumentList @('--elevation-task', 'uninstall', $sid) -Verb RunAs -WindowStyle Hidden -Wait -PassThru
+        if ($elevated.ExitCode -ne 0) { throw '管理员副本移除失败。' }
+    } catch { throw '没有移除管理员启动任务和副本（需要管理员确认），卸载未进行。' }
+    # Verify cleanup before deleting the per-user helper that could repair an incomplete removal.
+    $ErrorActionPreference = 'Continue'; & $schtasks /Query /TN $taskName /XML *> $null; $remainingExit = $LASTEXITCODE; $ErrorActionPreference = $prev
+    if ($remainingExit -eq 0 -or (Test-Path -LiteralPath $protected)) { throw '管理员启动任务或副本仍然存在，卸载未进行。' }
+}
+# Fail closed before deleting the repair helper if any local/unknown process remains.
+if (Get-Process -Name DotVoice, dotvoice-core -ErrorAction SilentlyContinue | Where-Object { -not $_.Path -or $_.Path.StartsWith($target + '\', [StringComparison]::OrdinalIgnoreCase) }) { throw '点声仍在运行，卸载未进行。' }
 # Delete only registered files. Any additional user files remain untouched.
 $files = Get-Content -LiteralPath (Join-Path $target 'installed-files.json') -Raw -Encoding UTF8 | ConvertFrom-Json
 foreach ($name in @($files.path) + @('installed.json','installed-files.json')) {

@@ -23,12 +23,13 @@ import time
 
 from .devices import PROFILES
 
-MODEL_LABELS = {'baseus': '倍思', 'pv60': '汉王 PV60'}
+MODEL_LABELS = {'baseus': 'BS-OH085', 'pv60': 'PV60'}
 IDENTITIES = {model: profile['identity'] for model, profile in PROFILES.items()}
 MAX_KNOWN = 16          # absent receivers kept for their names; oldest dropped first
 LABEL_MAX = 24
 RETRY_UNMAPPED = 5.0    # a node that is still starting is looked up again later
 READ_RETRY = .25        # another program (antivirus, backup) briefly holding instances.json
+BATTERY_REFRESH = 60.0  # s: an unchanged percentage still moves its report time ("x 分钟前上报") this often
 _CONTROL = re.compile(r'[\x00-\x1f\x7f]')
 
 
@@ -68,6 +69,8 @@ def _records(items):
             if isinstance(battery, dict) and type(battery.get('percent')) is int:
                 record['battery'] = {'percent': battery['percent'],
                                      'reported_at': float(battery.get('reported_at') or 0)}
+                if battery.get('estimate') is True:
+                    record['battery']['estimate'] = True
             if model in MODEL_LABELS and record['seq'] > 0:
                 records[record['id']] = record
         except (KeyError, TypeError, ValueError, OverflowError):
@@ -209,6 +212,9 @@ class InstanceRegistry:
         self.present = {}     # id -> set of HID paths seen now
         self.paths = {}       # upper path -> (model, parent or None, retry_at)
         self.active = None
+        # Baseus pens whose microphone latch a refused press left on (the LED blinks): the
+        # device list shows it until the pen reports its microphone off (memory only).
+        self.latched = set()
         self.warning = ''
         self._load()
         self.notice = self.warning  # about the file itself: stays for the session
@@ -372,6 +378,9 @@ class InstanceRegistry:
                     if rid in self.known:
                         self.known[rid]['last_seen'] = now
             self.present = {rid: groups[rid][2] for rid in ids}
+            if self.latched - ids:
+                changed = True
+                self.latched &= ids  # an unplugged pen's latch is nothing to point out any more
             if self.active not in self.present:
                 changed = changed or self.active is not None
                 self.active = None
@@ -452,16 +461,25 @@ class InstanceRegistry:
             return rid in self.present
 
     # -- state ------------------------------------------------------------------------
-    def battery(self, rid, percent):
+    def battery(self, rid, percent, at=None, estimate=False):
+        """`at`: when the pen reported it (default now); `estimate`: worked out from a voltage
+        (the PV60), not a percentage the pen sent. True when the pages should show it: a new
+        percentage, or the same one reported BATTERY_REFRESH after the time they show."""
         if rid is None or type(percent) is not int or not 0 <= percent <= 100:
             return False
+        reported = self.clock() if at is None else float(at)
         with self.lock:
             record = self.known.get(rid)
             if record is None:
                 return False
             previous = record['battery']
-            record['battery'] = {'percent': percent, 'reported_at': self.clock()}
-            changed = previous is None or previous['percent'] != percent
+            changed = (previous is None or previous['percent'] != percent
+                       or bool(previous.get('estimate')) != bool(estimate)
+                       or reported - previous['reported_at'] >= BATTERY_REFRESH)
+            if changed:
+                record['battery'] = {'percent': percent, 'reported_at': reported}
+                if estimate:
+                    record['battery']['estimate'] = True
         if changed:
             self.save()
         return changed
@@ -493,9 +511,42 @@ class InstanceRegistry:
             record = self.known.get(rid)
             return self._label(record) if record else None
 
-    @staticmethod
-    def _label(record):
-        return record['label'] or '%s #%d' % (MODEL_LABELS.get(record['model'], record['model']), record['seq'])
+    def _label(self, record):
+        """The name the user gave a pen, else its model: 'PV60', 'BS-OH085 #2' once another of
+        that model is known (plugged in or not), so that two pens can be told apart."""
+        if record['label']:
+            return record['label']
+        model = MODEL_LABELS.get(record['model'], record['model'])
+        if sum(1 for other in self.known.values() if other['model'] == record['model']) > 1:
+            return '%s #%d' % (model, record['seq'])
+        return model
+
+    def pen_label(self, model, rid=None):
+        """How a message names a pen: the name the user gave it; else, with one pen of its model
+        plugged in (or the receiver unknown), 'BS-OH085' / 'PV60'; else 'BS-OH085 #2'."""
+        with self.lock:
+            record = self.known.get(rid) if rid is not None else None
+            if record is None and model is not None:
+                here = [self.known[i] for i in self.present if self.known.get(i, {}).get('model') == model]
+                record = here[0] if len(here) == 1 else None
+            if record is not None:
+                model = record['model']
+                if record['label']:
+                    return record['label']
+                if sum(1 for i in self.present if self.known.get(i, {}).get('model') == model) > 1:
+                    return self._label(record)
+            return MODEL_LABELS.get(model, '这支笔')
+
+    def set_latched(self, rid, on):
+        """A Baseus pen's microphone latch is (on) or is no longer (off) left on. True: changed."""
+        with self.lock:
+            if rid is None or (on and rid not in self.known) or (rid in self.latched) == bool(on):
+                return False
+            if on:
+                self.latched.add(rid)
+            else:
+                self.latched.discard(rid)
+            return True
 
     def snapshot(self):
         with self.lock:
@@ -503,5 +554,6 @@ class InstanceRegistry:
             return [{'id': r['id'], 'model': r['model'], 'label': self._label(r),
                      'present': r['id'] in self.present,
                      'battery': dict(r['battery']) if r['battery'] else None,
-                     'last_used': r['last_used'], 'active': r['id'] == self.active}
+                     'last_used': r['last_used'], 'active': r['id'] == self.active,
+                     'latched': r['id'] in self.latched}
                     for r in records]

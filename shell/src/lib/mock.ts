@@ -1,7 +1,7 @@
 /* Browser-only preview data. Not used inside the app; the UI labels it as a preview. */
 import { keyText } from './engine';
-import { ELEVATION_NOTICE } from './elevation';
-import type { ElevationStatus, EngineInfo, EnginePrefs, HotkeyApp, LiveSource, Mode, Note, OverlayEnvelope, OverlayLayout, OverlayMonitor, PenInstance, SecretName, Snapshot, Tool } from './types';
+import { ELEVATION_NOTICE, type ElevationStatus } from './elevation';
+import type { EngineInfo, EnginePrefs, HotkeyApp, LiveSource, Mode, Note, OverlayEnvelope, OverlayLayout, OverlayMonitor, PenInstance, SecretName, Snapshot, Tool } from './types';
 
 type Handler = (event: string, data: any) => void;
 
@@ -68,9 +68,9 @@ const mask = (value: string) => (value.length >= 12 ? '••••' + value.sli
 function sampleInstances(): PenInstance[] {
   const t = now();
   return [
-    { id: 'baseus:3f9a12c0', model: 'baseus', label: '倍思 #1', present: true, battery: { percent: 76, reported_at: t - 240 }, last_used: t - 600, active: false },
-    { id: 'baseus:7b21e4d9', model: 'baseus', label: '倍思 #2', present: true, battery: { percent: 18, reported_at: t - 3600 }, last_used: t - 86400 * 2, active: false },
-    { id: 'baseus:c0ffee01', model: 'baseus', label: '倍思 #3', present: false, battery: { percent: 52, reported_at: t - 86400 * 5 }, last_used: t - 86400 * 5, active: false },
+    { id: 'baseus:3f9a12c0', model: 'baseus', label: 'BS-OH085 #1', present: true, battery: { percent: 76, reported_at: t - 240 }, last_used: t - 600, active: false },
+    { id: 'baseus:7b21e4d9', model: 'baseus', label: 'BS-OH085 #2', present: true, battery: { percent: 18, reported_at: t - 3600 }, last_used: t - 86400 * 2, active: false },
+    { id: 'baseus:c0ffee01', model: 'baseus', label: 'BS-OH085 #3', present: false, battery: { percent: 52, reported_at: t - 86400 * 5 }, last_used: t - 86400 * 5, active: false },
   ];
 }
 
@@ -84,13 +84,14 @@ export function createMock() {
   // ?wizard=1 previews a fresh install: the setup wizard opens by itself.
   const fresh = params.get('wizard') === '1';
   // 兼容管理员权限窗口: an administrator account, not elevated, no task (?admin=0: a standard account).
-  const elevation: ElevationStatus = { elevated: false, available: params.get('admin') !== '0', task: 'missing', task_path: null, smoke: false };
+  const elevation: ElevationStatus = { elevated: false, available: params.get('admin') !== '0', task: 'missing', task_path: null, smoke: false, agent_connected: false, agent_error: null, agent_protocol: 1, agent_capable: true, protection: 'current', pin: 'ok', source_verified: true, task_enabled: false };
   const secrets: Partial<Record<SecretName, string>> = {};  // masked values only
   let testing = false;
   let meterTimer = 0;
   let meterUntil = 0;
+  let pv60Mode: 'hold' | 'toggle' | null = null;  // the user's own PV60 choice, as the core keeps it
   const snap: Snapshot = {
-    version: '0.11.8-preview',
+    version: '0.14.9-preview',
     state: { phase: 'disconnected', message: '', armed: false },
     result: null,
     usage: {
@@ -102,15 +103,16 @@ export function createMock() {
       totals: { observed: 0, armed: 0, recording: 0, sessions: 158, audio_seconds: 5400, speech_seconds: 3100 },
       battery: { percent: 76, reported_at: now() - 240, source: 'baseus_hid' },
       battery_samples: [100, 96, 92, 88, 84, 80, 76].map((percent, i) => ({ percent, at: now() - (6 - i) * 36000 })),
-      recent_sessions: [{ audio_seconds: 11.3, speech_seconds: 4.2, ended: now() - 600, outcome: 'completed' }],
+      recent_sessions: [{ audio_seconds: 11.3, speech_seconds: 4.2, ended: now() - 600, outcome: 'completed',
+        latency: { stop_to_text_ms: 1040, tail_ms: 150, start_ms: 320, mic_ms: null, partials: 0, first_partial_ms: null, engine: 'OpenLess' } }],
       reduced_motion: false, warning: '', now: now(),
     },
     devices: [
-      { id: 'baseus', name: '倍思 BS-OH085', short: 'BS-OH085', present: !noDevices, validation: '长按 / 短按已实测', modes: ['native'], microphone: 'BaseusPresent' },
-      { id: 'pv60', name: '汉王 PV60', short: 'PV60', present: false, validation: '协议适配 · 等待实机验收', modes: ['hold', 'toggle'], microphone: 'Ai Pointer' },
+      { id: 'baseus', name: 'BS-OH085', short: 'BS-OH085', present: !noDevices, validation: '长按 / 短按已实测', modes: ['native'], microphone: 'BaseusPresent' },
+      { id: 'pv60', name: 'PV60', short: 'PV60', present: false, validation: '协议适配 · 等待实机验收', modes: ['hold', 'toggle'], microphone: 'Ai Pointer' },
     ],
     instances: noDevices ? [] : sampleInstances(),
-    selected: 'baseus', mode: 'hold',
+    selected: 'baseus', preference: 'auto', mode: 'toggle',
     tidepool: noDevices
       ? { installed: true, receiver_running: true, receiver_version: '4.0.5', control_supported: true, device_online: false, usb_connected: false, link: 'unknown', enabled: true, battery_percent: null, message: '预览数据：接收器在线，设备未连接' }
       : { installed: true, receiver_running: true, receiver_version: '4.0.5', control_supported: true, device_online: true, usb_connected: false, link: '无线', enabled: true, battery_percent: null, message: '预览数据：接收器在线，设备无线连接' },
@@ -267,6 +269,67 @@ export function createMock() {
       state('idle', testing ? '试说完成；文字没有输入到光标处' : '本段已完成');
     });
   }
+  /* A PV60 recording (core 0.12 state.mic): the microphone warms up first ('开麦中…'), goes live
+     (the start cue, the timer starts), or turns 'slow' after 1.2 s without audio before it comes
+     alive; the stop is followed by the tail ('正在收尾…'). `hold`: stay at that stage (UI QA). */
+  function pv60(kind: 'input' | 'notes' = 'input', { slow = false, hold }: { slow?: boolean; hold?: 'warming' | 'slow' | 'live' | 'tail' } = {}) {
+    timers.forEach(clearTimeout); timers = [];
+    if (snap.destination !== kind && kind === 'notes') setMode(kind, 'key');
+    if (snap.state.phase === 'disconnected') state('idle', '连接成功');
+    const owner = { model: 'pv60' as const, receiver: 'pv60:c85418a1' };
+    const label = 'PV60';
+    const at = (phase: Snapshot['state']['phase'], extra: Record<string, unknown> = {}) => {
+      snap.state = { phase, message: '', armed: true, destination: kind, owner, owner_label: label, ...extra };
+      emit('state', snap.state);
+    };
+    later(100, () => at('starting'));
+    later(250, () => at('recording', { mic: 'warming' }));
+    if (hold === 'warming') return;
+    const liveAt = slow ? 2000 : 700;
+    if (slow) later(1450, () => at('recording', { mic: 'slow' }));
+    if (hold === 'slow') return;
+    later(liveAt, () => at('recording', { mic: 'live' }));
+    let n = 0;
+    later(liveAt, () => {
+      const tick = window.setInterval(() => emit('level', 0.03 + 0.06 * Math.abs(Math.sin(++n * 0.4))), 100);
+      timers.push(tick as unknown as number);
+    });
+    if (hold === 'live') return;
+    later(liveAt + 2600, () => at('recording', { mic: 'live', tail: true }));
+    if (hold === 'tail') return;
+    later(liveAt + 3200, () => at('processing'));
+    later(liveAt + 4000, () => {
+      const text = '下午三点在三楼会议室开会。';
+      emit('result', { text, seconds: 0.5, envelope: Array.from({ length: 40 }, (_, i) => 0.02 + 0.04 * Math.abs(Math.sin(i * 0.4))), destination: kind });
+      session(1180);
+      state('idle', '本段已完成');
+    });
+  }
+  /* One recording more in the usage ledger, with its end-to-text time (the voice page's line). */
+  function session(stopToText: number) {
+    const entry = { audio_seconds: 4, speech_seconds: 2.4, ended: now(), outcome: 'completed',
+      latency: { stop_to_text_ms: stopToText, tail_ms: 550, start_ms: 300, mic_ms: 640, partials: 0, first_partial_ms: null, engine: snap.engine?.label ?? null } };
+    snap.usage = { ...snap.usage, recent_sessions: [...snap.usage.recent_sessions, entry].slice(-20), now: now() };
+    emit('usage', snap.usage);
+  }
+  /* A refused press, worded as the core words it (feedback-ux §2.5). quiet: someone is recording
+     (the capsule adds a pill beside that card, no sound); latched: a Baseus light stays on. */
+  const REFUSALS: Record<string, { title: string; hint: string }> = {
+    other_pen: { title: 'BS-OH085 #1 · 请稍候', hint: 'PV60 正在录音，说完再按 ⑥' },
+    other_pen_latched: { title: 'BS-OH085 #1 · 请稍候', hint: 'PV60 正在录音 · BS-OH085 笔灯在闪，再按一下 ⑥ 可熄灭' },
+    processing: { title: '上一段还在识别', hint: '稍等几秒，识别完再按 ⑥' },
+    paused: { title: '语音输入已暂停', hint: '点托盘图标或主窗口的「启用语音」后再按' },
+    pv60_not_ready: { title: 'PV60 还没准备好', hint: '正在连接接收器，几秒后再按语音键' },
+    engine_busy: { title: '另一台设备正在说话', hint: '等它说完再按 ⑥' },
+  };
+  function refuse(reason = 'other_pen', { quiet = busy(), latched = false, pen = 'BS-OH085 #1' }: { quiet?: boolean; latched?: boolean; pen?: string } = {}) {
+    const words = REFUSALS[latched && reason === 'other_pen' ? 'other_pen_latched' : reason] ?? { title: '请稍候', hint: '' };
+    emit('refusal', { reason, ...words, pen_label: pen, owner_label: 'PV60', latched, quiet, at: now() });
+  }
+  /* A refused Baseus press left its light on: remind after the recording, or the pen reported its mic off. */
+  const latch = (kind: 'reminder' | 'off' = 'reminder') => emit('latch', kind === 'reminder'
+    ? { kind, title: 'BS-OH085 笔灯还亮着', hint: '按一下 ⑥ 熄灭，再按一下开始说话', pen_label: 'BS-OH085 #1' }
+    : { kind, title: 'BS-OH085 笔麦已关闭', hint: '再按 ⑥ 开始说话', pen_label: 'BS-OH085 #1' });
   const key = (action = 'start') => emit('key', action);
   /* An administrator window in front: a ⑤ click it dropped (said once per window), or text
      it refused (kept: copied to the clipboard). */
@@ -295,12 +358,20 @@ export function createMock() {
   const calls: string[] = [];
   const failures = new Map<string, string>();
   const fail = (method: string, message = '预览：模拟失败') => { failures.set(method, message); };
-  (window as any).__demo = { play, speak, key, setMode, setTool, emit, state, setInstances, snap, secrets, blocked, refused, elevation, leases, monitors, layout, shellEmit, hits, calls, fail };
+  // The shell's core_status ({running, ready, down}); QA sets `down` to preview a core that is gone.
+  // restartError: the next 重新启动核心 fails with it.
+  const coreStatus: { running: boolean; ready: boolean; down: { message: string; code?: number; restarting?: boolean } | null } = { running: true, ready: true, down: null };
+  const coreQa = { restartError: '' };
+  (window as any).__demo = { play, speak, pv60, refuse, latch, session, key, setMode, setTool, emit, state, setInstances, snap, secrets, blocked, refused, elevation, leases, monitors, layout, shellEmit, hits, calls, fail, coreStatus, coreQa };
   const query = params.get('demo');
   const live = params.get('live');  // ?live=remote: the demo session streams accurate words
   if (query === 'input' || query === 'notes') setTimeout(() => play(query, { source: live === 'remote' || live === 'cloud' ? live : undefined }), 400);
   if (query === 'switch') setTimeout(() => setMode(MODES[(MODES.indexOf(snap.destination) + 1) % MODES.length], 'key'), 400);
   if (query === 'present') setTimeout(() => { setMode('present', 'key'); later(2200, () => setTool('spotlight')); }, 400);
+  // ?demo=pv60 (?slow=1): a PV60 recording that warms up first; ?demo=refusal: a press refused
+  // while that recording runs (the pill beside the card), then one with nothing on screen.
+  if (query === 'pv60') setTimeout(() => pv60('input', { slow: params.get('slow') === '1' }), 400);
+  if (query === 'refusal') setTimeout(() => { pv60('input', { hold: 'live' }); later(1600, () => refuse('other_pen', { quiet: true })); }, 400);
 
   return {
     on(handler: Handler) { handlers.add(handler); return () => handlers.delete(handler); },
@@ -310,7 +381,12 @@ export function createMock() {
       return () => { shellHandlers.get(event)?.delete(handler); };
     },
     async shell(name: string, args?: Record<string, unknown>) {
-      if (name === 'core_ready') return snap;
+      if (name === 'core_ready') return coreStatus.running ? snap : null;
+      if (name === 'core_status') return structuredClone(coreStatus);
+      if (name === 'core_restart') {
+        if (coreQa.restartError) throw coreQa.restartError;
+        return;
+      }
       if (name === 'overlay_layout') return { ...layout };
       if (name === 'overlay_snapshot') return overlayCache;
       if (name === 'overlay_publish') { overlayCache = { seq: ++overlaySeq, model: args?.model }; return overlayCache; }
@@ -324,19 +400,20 @@ export function createMock() {
       }
       if (name === 'elevation_status') return { ...elevation };
       if (name === 'elevation_set') {
-        // The real shell asks UAC, registers / deletes the logon task and restarts DotVoice.
+        // The real shell asks UAC, updates the task, then connects the core without restarting the UI.
         await new Promise((done) => setTimeout(done, 300));
         if (busy()) throw '正在录音或识别，请等本段结束后再切换';
         const enabled = !!args?.enabled;
-        if (enabled && !elevation.available) throw '当前 Windows 账户不是管理员，无法以管理员身份运行点声';
+        if (enabled && !elevation.available) throw '当前 Windows 账户不是管理员，无法开启管理员核心';
         elevation.task = enabled ? 'ours' : 'missing';
-        elevation.elevated = enabled;  // as after the restart
+        elevation.agent_connected = enabled;
+        elevation.task_enabled = enabled;
         snap.elevation = { elevated: enabled, can_elevate: elevation.available };
         snap.prefs = { ...snap.prefs, general: { ...snap.prefs.general, run_elevated: enabled } };
         emit('prefs', snap.prefs);
-        return { restarting: true };
+        return { restarting: false, connected: enabled };
       }
-      if (name === 'elevation_restart') { elevation.elevated = true; return { restarting: true }; }
+      if (name === 'elevation_restart') { elevation.agent_connected = true; return { restarting: false, connected: true }; }
       return undefined;
     },
     async call(method: string, params: any): Promise<any> {
@@ -464,7 +541,7 @@ export function createMock() {
           meterUntil = Date.now() + Number(params.seconds ?? 0) * 1000;
           clearInterval(meterTimer);
           if (params.seconds > 0) {
-            emit('meter', { ok: !noDevices, message: noDevices ? '未连接所选设备：倍思 BS-OH085' : '' });
+            emit('meter', { ok: !noDevices, message: noDevices ? '未连接所选设备：BS-OH085' : '' });
             if (!noDevices) {
               let n = 0;
               meterTimer = window.setInterval(() => {
@@ -515,11 +592,19 @@ export function createMock() {
           return { learning: { device: params.device, slot: params.slot, step: 'tap', captured: [] } };
         case 'binding_cancel': return { ok: true };
         case 'open_diagnostics': return { ok: true, path: 'C:\\Users\\预览\\AppData\\Local\\DotVoice\\runtime\\diagnostics' };
-        case 'select_device': snap.selected = params.device; snap.mode = params.mode ?? 'hold'; return { ...snap };
+        case 'select_device':
+          // Like the core: 'auto' or a model is only a preference (both pens stand by); a mode is the
+          // user's PV60 choice, kept until changed, else 单击切换.
+          if (params.mode) pv60Mode = params.mode;
+          snap.preference = params.device;
+          snap.selected = params.device === 'auto'
+            ? (snap.devices.every((d) => d.present === (d.id === 'pv60')) ? 'pv60' : 'baseus') : params.device;
+          snap.mode = pv60Mode ?? 'toggle';
+          return { ...snap };
         case 'rename_instance': {
-          // Like the core: an empty label restores the default "倍思 #n".
+          // Like the core: an empty label restores the default "BS-OH085 #n".
           const label = String(params.label ?? '').trim();
-          return { instances: setInstances((snap.instances ?? []).map((p, i) => (p.id === params.id ? { ...p, label: label || `倍思 #${i + 1}` } : p))) };
+          return { instances: setInstances((snap.instances ?? []).map((p, i) => (p.id === params.id ? { ...p, label: label || `BS-OH085 #${i + 1}` } : p))) };
         }
         case 'tidepool_action': return { status: snap.tidepool };
         case 'mark': return snap.usage;

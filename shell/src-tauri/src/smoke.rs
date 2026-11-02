@@ -517,7 +517,7 @@ fn multi_monitor_checks(app: &AppHandle, report: &mut Map<String, Value>) {
 /// from a CSS-only tint. All settings/files belong to the isolated smoke core.
 fn appearance_checks(app: &AppHandle, report: &mut Map<String, Value>) {
     use tauri::WebviewUrl;
-    use windows_sys::Win32::Graphics::{Dwm::{DwmGetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE}, Gdi::GetPixel};
+    use windows_sys::Win32::Graphics::{Dwm::{DwmGetWindowAttribute, DWMWA_CAPTION_BUTTON_BOUNDS, DWMWA_SYSTEMBACKDROP_TYPE}, Gdi::GetPixel};
     let Some(main) = app.get_webview_window("main") else { return };
     let Ok(hwnd) = main.hwnd() else { return };
     let core = app.state::<Arc<CoreClient>>();
@@ -530,7 +530,9 @@ fn appearance_checks(app: &AppHandle, report: &mut Map<String, Value>) {
         if ok { value } else { 0 }
     };
     let saved = core.ready.lock().unwrap().as_ref().and_then(|s| s["prefs"]["appearance"]["theme"].as_str()).unwrap_or("system").to_string();
-    report.insert("glassNativeAcrylic".into(), json!(set_theme("glass") && wait_until(Duration::from_secs(4), || backdrop() == 3)));
+    // Acrylic (appearance::glass_effect); Mica would be 2.
+    let expected = crate::appearance::glass_backdrop_type();
+    report.insert("glassNativeBackdrop".into(), json!(set_theme("glass") && wait_until(Duration::from_secs(4), || backdrop() == expected)));
     let dir = shots_dir();
     // about:blank is local, with no application handlers, microphone or network.
     let under = WebviewWindowBuilder::new(app, "smoke-underlay", WebviewUrl::External("about:blank".parse().unwrap()))
@@ -578,12 +580,18 @@ fn appearance_checks(app: &AppHandle, report: &mut Map<String, Value>) {
         let changes = samples.len() == 2 && [0, 8, 16].iter().map(|shift| {
             (((samples[0] >> shift) & 255) as i32 - ((samples[1] >> shift) & 255) as i32).abs()
         }).sum::<i32>() > 12;
-        report.insert("glassShowsBehindWindow".into(), json!(changes));
+        if expected == 3 {
+            report.insert("glassShowsBehindWindow".into(), json!(changes));
+        } else {
+            // Mica tints with the wallpaper, never with the windows behind: a change here would
+            // mean the page is transparent with no native material under it.
+            report.insert("glassMicaIgnoresWindowsBehind".into(), json!(!changes));
+        }
         let _ = main.hide();
         let _ = main.show();
         let _ = main.set_focus();
         std::thread::sleep(Duration::from_millis(300));
-        report.insert("glassSurvivesHideShow".into(), json!(backdrop() == 3));
+        report.insert("glassSurvivesHideShow".into(), json!(backdrop() == expected));
         if let (Ok(original), Ok(size), Ok(monitors)) = (main.outer_position(), main.outer_size(), main.available_monitors()) {
             let mut across = true;
             for monitor in monitors {
@@ -605,7 +613,7 @@ fn appearance_checks(app: &AppHandle, report: &mut Map<String, Value>) {
                             ReleaseDC(std::ptr::null_mut(), dc);
                         }
                     }
-                    across &= backdrop() == 3 && pixels[0] != pixels[1];
+                    across &= backdrop() == expected && (expected != 3 || pixels[0] != pixels[1]);
                 } else { across = false; }
             }
             let _ = main.set_position(original); let _ = main.set_size(size);
@@ -613,9 +621,52 @@ fn appearance_checks(app: &AppHandle, report: &mut Map<String, Value>) {
         }
         let _ = under.close();
     }
+    // The light liquid glass sits on the same Acrylic, in its light tint.
+    report.insert("glassLightNativeBackdrop".into(), json!(set_theme("glass-light") && wait_until(Duration::from_secs(4), || backdrop() == expected)));
+    // No native caption buttons (winstyle::drop_system_menu), also after tao rewrites the style:
+    // DWM then reports empty bounds for them, and a failed read counts as a failure. The real
+    // frames are saved as smoke-main-{maximized,restored}-{theme}.bmp, as the numbers alone cannot
+    // show a second set.
+    let no_native_buttons = || {
+        let mut rect = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let ok = unsafe { DwmGetWindowAttribute(hwnd.0 as _, DWMWA_CAPTION_BUTTON_BOUNDS as u32,
+            &mut rect as *mut _ as _, std::mem::size_of_val(&rect) as u32) } == 0;
+        ok && rect.right <= rect.left
+    };
+    let frames = |theme: &str| {
+        let _ = main.set_always_on_top(true);
+        let _ = main.maximize();
+        let maximised = wait_until(Duration::from_secs(3), || main.is_maximized().unwrap_or(false));
+        std::thread::sleep(Duration::from_millis(700));
+        let shot = save_window_bmp(&main, &dir.join(format!("smoke-main-maximized-{theme}.bmp")));
+        let clean = maximised && shot && no_native_buttons();
+        let _ = main.unmaximize();
+        let restored = wait_until(Duration::from_secs(3), || !main.is_maximized().unwrap_or(true));
+        std::thread::sleep(Duration::from_millis(400));
+        let shot = save_window_bmp(&main, &dir.join(format!("smoke-main-restored-{theme}.bmp")));
+        let _ = main.set_always_on_top(false);
+        clean && restored && shot && no_native_buttons()
+    };
+    report.insert("glassLightNoNativeCaptionButtons".into(), json!(frames("glass-light")));
+    // Hiding and minimising make tao write the style again, too.
+    let _ = main.hide();
+    let hidden = wait_until(Duration::from_secs(3), || !main.is_visible().unwrap_or(true));
+    let _ = main.show();
+    let shown = wait_until(Duration::from_secs(3), || main.is_visible().unwrap_or(false));
+    let _ = main.minimize();
+    let minimised = wait_until(Duration::from_secs(3), || main.is_minimized().unwrap_or(false));
+    let _ = main.unminimize();
+    let back = wait_until(Duration::from_secs(3), || !main.is_minimized().unwrap_or(true));
+    report.insert("noNativeCaptionButtonsAfterHideAndMinimize".into(), json!(hidden && shown && minimised && back && no_native_buttons()));
+    report.insert("glassNoNativeCaptionButtons".into(), json!(set_theme("glass")
+        && wait_until(Duration::from_secs(4), || backdrop() == expected) && frames("glass")));
     report.insert("darkClearsNativeBackdrop".into(), json!(set_theme("dark") && wait_until(Duration::from_secs(4), || backdrop() == 1)));
     std::thread::sleep(Duration::from_millis(400));
     let _ = save_window_bmp(&main, &dir.join("smoke-main-dark.bmp"));
+    report.insert("darkNoNativeCaptionButtons".into(), json!(frames("dark")));
+    let light = set_theme("light") && wait_until(Duration::from_secs(4), || main.theme().ok() == Some(tauri::Theme::Light));
+    std::thread::sleep(Duration::from_millis(400));
+    report.insert("lightNoNativeCaptionButtons".into(), json!(light && frames("light")));
     let _ = set_theme(&saved);
 }
 
@@ -673,6 +724,9 @@ fn documentation_shots(app: &AppHandle, report: &mut Map<String, Value>) {
         saved &= save_window_bmp(&main, &dir.join(format!("readme-home-{theme}.bmp")));
     }
     let _ = main.eval("[...document.querySelectorAll('[aria-label=\"主导航\"] button')].find(b=>b.textContent.includes('设置'))?.click()");
+    // Settings open on 语音; the capsule's controls are on the 声音与胶囊 tab.
+    saved &= dom(&main, "!!document.querySelector('.section-bar [role=\"tab\"]')");
+    let _ = main.eval("[...document.querySelectorAll('.section-bar [role=\"tab\"]')].find(b=>b.textContent.includes('声音与胶囊'))?.click()");
     saved &= dom(&main, "!!document.querySelector('#set-feedback select:not(:disabled)')");
     let _ = main.eval("(()=>{const select=document.querySelector('[aria-label=\"胶囊显示范围\"]');if(select){select.value='one';select.dispatchEvent(new Event('change',{bubbles:true}));}})()");
     saved &= dom(&main, "!!document.querySelector('[aria-label=\"胶囊显示器\"]:not(:disabled)')");
@@ -864,6 +918,8 @@ pub fn run(app: AppHandle) {
         core.shutdown(Duration::from_secs(5));
         report.insert("coreStoppedOnQuit".into(), json!(!core.is_running()));
         let runtime = data_dir().join("runtime");
+        // The core creates this folder; a core that never started must still leave its report.
+        let _ = std::fs::create_dir_all(&runtime);
         let _ = std::fs::write(runtime.join("ui-smoke.json"), serde_json::to_vec_pretty(&Value::Object(report)).unwrap_or_default());
         clean_up(&runtime);
         app.exit(0);

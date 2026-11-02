@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 $env:PYTHONPATH = ''
-$version = '0.11.8'
+$version = '0.14.9'
 $output = Join-Path $PSScriptRoot "dist\$version"
 $distRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot 'dist'))
 $output = [IO.Path]::GetFullPath($output)
@@ -93,14 +93,23 @@ Clear-BuildOutput $output (Join-Path $PSScriptRoot 'backups')
 
 # 1. Python core: console subsystem so piped stdio works; the shell starts it
 #    with CREATE_NO_WINDOW, so no console ever appears.
+# The interpreter's own ssl.py may read data files that sit beside it: Codex's Python runtime (the
+# .venv's base) loads codex-rejected-cas.pem on every SSLContext. A frozen core must carry them,
+# or every TLS connection (OpenLess, Doubao, Bailian, the update check) fails at once.
+$sslDir = (& .\.venv\Scripts\python.exe -I -c "import os, ssl; print(os.path.dirname(ssl.__file__))").Trim()
+$sslData = @(Get-ChildItem -LiteralPath $sslDir -File -Filter '*.pem' -ErrorAction SilentlyContinue |
+    ForEach-Object { '--add-data'; "$($_.FullName);." })
 & .\.venv\Scripts\python.exe -m PyInstaller --noconfirm --clean --console --name dotvoice-core `
     --distpath (Join-Path $output 'core-build') --workpath build\core --specpath build\core `
     --additional-hooks-dir tools\hooks --hidden-import hid --copy-metadata hidapi `
     --exclude-module sherpa_onnx --exclude-module pypinyin --exclude-module numpy `
     --exclude-module webview --exclude-module clr --exclude-module pythonnet --exclude-module tkinter `
     --exclude-module PyQt5 --exclude-module PyQt6 --exclude-module PySide2 --exclude-module PySide6 `
-    core_main.py
+    @sslData core_main.py
 if ($LASTEXITCODE -ne 0) { throw 'Core build failed' }
+# The packaged core must be able to open TLS connections (see above).
+& (Join-Path $output 'core-build\dotvoice-core\dotvoice-core.exe') --check-tls
+if ($LASTEXITCODE -ne 0) { throw 'Core TLS self-test failed: the packaged core cannot create TLS connections' }
 # 2. Tauri shell (frontend is built by beforeBuildCommand).
 Push-Location shell
 try {
@@ -117,13 +126,13 @@ Move-Item -LiteralPath (Join-Path $output 'core-build\dotvoice-core') -Destinati
 $coreBuild = [IO.Path]::GetFullPath((Join-Path $output 'core-build'))
 if ([IO.Path]::GetDirectoryName($coreBuild) -ne $output) { throw 'Core build path is invalid' }
 Remove-Item -LiteralPath $coreBuild -Recurse -Force
-Copy-Item config.json,README.md,VALIDATION.md,ACCEPTANCE.md,RELEASE_0.11.8.md,LICENSE,THIRD_PARTY_PV60.md -Destination $app
+Copy-Item config.json,README.md,VALIDATION.md,ACCEPTANCE.md,RELEASE_0.14.9.md,LICENSE,THIRD_PARTY_PV60.md -Destination $app
 Copy-Item -LiteralPath licenses -Destination $app -Recurse -Force
 $integration = Join-Path $app 'integrations\tidepool'
 New-Item -ItemType Directory -Path (Join-Path $integration 'receiver') -Force | Out-Null
 Copy-Item -LiteralPath 'integrations\tidepool\install-control.ps1','integrations\tidepool\README.md' -Destination $integration
 Copy-Item -LiteralPath 'integrations\tidepool\receiver\tidepool_receiver.py','integrations\tidepool\receiver\tidepool_control.py' -Destination (Join-Path $integration 'receiver')
-Copy-Item -LiteralPath 'installer\uninstall.ps1' -Destination $app
+Copy-Item -LiteralPath 'installer\uninstall.ps1','installer\agent.json' -Destination $app
 & .\.venv\Scripts\python.exe tools\install_manifest.py $app
 if ($LASTEXITCODE -ne 0) { throw 'Manifest failed' }
 Write-Output "Built $app"

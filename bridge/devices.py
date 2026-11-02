@@ -1,12 +1,20 @@
 """Device identities, selected explicitly. No default microphone fallback."""
 PROFILES = {
-    'baseus': {'id': 'baseus', 'name': '倍思 BS-OH085', 'short': 'BS-OH085',
+    'baseus': {'id': 'baseus', 'name': 'BS-OH085', 'short': 'BS-OH085',
                'identity': 'VID_ABC8&PID_CA08', 'microphone': 'BaseusPresent',
                'validation': '长按 / 短按已实测', 'modes': ['native']},
-    'pv60': {'id': 'pv60', 'name': '汉王 PV60', 'short': 'PV60',
+    'pv60': {'id': 'pv60', 'name': 'PV60', 'short': 'PV60',
              'identity': 'VID_0611&PID_3001', 'microphone': 'Ai Pointer',
-             'validation': '协议适配 · 等待实机验收', 'modes': ['hold', 'toggle']},
+             # Only 单击切换: the voice key's down and up arrive together (~20-25 ms apart, trace
+             # 2026-10-26) and its long press is the firmware air mouse, so 按住说话 cannot work.
+             'validation': '协议适配 · 等待实机验收', 'modes': ['toggle']},
 }
+
+
+def pv60_mode(value):
+    """A stored or requested PV60 mode as it is used: 'hold' (retired) and 'toggle' -> 'toggle';
+    anything else None (not a mode)."""
+    return 'toggle' if value in ('hold', 'toggle') else None
 
 
 def get_profile(device):

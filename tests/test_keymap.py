@@ -277,9 +277,12 @@ class ModeToggleTests(unittest.TestCase):
         for _ in range(2):  # notes -> present -> input
             self.core.on_hid(event(0x7c))
             self.core.on_hid(event(0x7d))
-        wait_for(lambda: len(self.sounds) >= 3)
+        wait_for(lambda: len([s for s in self.sounds if s.startswith('mode_')]) >= 3)
         self.assertEqual([m['value'] for m in self.modes()], ['notes', 'present', 'input'])
-        self.assertEqual(self.sounds[-3:], ['mode_notes', 'mode_present', 'mode_input'])
+        self.assertEqual([s for s in self.sounds if s.startswith('mode_')], ['mode_notes', 'mode_present', 'mode_input'])
+        # The short ⑦ (7a) with the voice paused is refused out loud since 0.12 ('busy').
+        self.assertIn('busy', self.sounds)
+        self.assertEqual([v['reason'] for k, v in self.events if k == 'refusal'], ['paused'])
         self.assertEqual(self.control.destination, 'input')
         self.assertNotIn('start', self.backend.calls)
         self.assertEqual(self.core.prefs.get('mode'), 'input')

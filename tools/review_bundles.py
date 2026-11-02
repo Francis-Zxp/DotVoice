@@ -20,7 +20,7 @@ AREAS = {
                 'bridge/upstream.py'],
     'py-input': ['bridge/airmouse.py', 'bridge/keymap.py', 'bridge/voice_dsp.py', 'bridge/rawinput.py',
                  'bridge/speech_meter.py', 'bridge/sounds.py', 'bridge/tidepool.py', 'bridge/instances.py',
-                 'bridge/pv60.py', 'bridge/devices.py', 'bridge/battery.py', 'bridge/usage.py'],
+                 'bridge/pv60.py', 'bridge/pv60_trace.py', 'bridge/pv60_conflicts.py', 'bridge/devices.py', 'bridge/battery.py', 'bridge/usage.py'],
     'rust': sorted(f'shell/src-tauri/src/{p.name}' for p in (ROOT / 'shell/src-tauri/src').glob('*.rs')),
 }
 front = sorted(str(p.relative_to(ROOT)).replace('\\', '/') for p in (ROOT / 'shell/src').rglob('*')

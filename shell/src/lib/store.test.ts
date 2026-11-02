@@ -5,6 +5,7 @@ const bus = vi.hoisted(() => ({
   handler: null as null | ((event: string, data: any) => void),
   call: (() => {}) as (...args: any[]) => Promise<any>,
   ready: (() => Promise.resolve(null)) as () => Promise<any>,
+  status: (() => Promise.resolve(null)) as () => Promise<any>,
 }));
 vi.mock('./bridge', () => ({
   call: (...args: any[]) => bus.call(...args),
@@ -12,7 +13,7 @@ vi.mock('./bridge', () => ({
     bus.handler = handler;
     return () => {};
   },
-  shell: { ready: () => bus.ready() },
+  shell: { ready: () => bus.ready(), status: () => bus.status() },
   inTauri: true,
   isMock: false,
   CoreError: class extends Error {},
@@ -20,8 +21,9 @@ vi.mock('./bridge', () => ({
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>((done) => { resolve = done; });
-  return { promise, resolve };
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail; });
+  return { promise, resolve, reject };
 }
 
 const snap = (phase: string, extra: Record<string, unknown> = {}) => ({
@@ -36,6 +38,7 @@ beforeEach(() => {
   vi.useFakeTimers();
   bus.handler = null;
   bus.ready = () => Promise.resolve(null);
+  bus.status = () => Promise.resolve(null);
   vi.stubGlobal('window', { setTimeout: (f: () => void, ms: number) => setTimeout(f, ms) });
 });
 afterEach(() => {
@@ -62,7 +65,7 @@ describe('connectCore', () => {
     expect(s.tidepool).toEqual({ battery: 80 });
   });
 
-  it('merges the same way when it falls back to the cached ready snapshot', async () => {
+  it('does not apply a startup cache after a current state arrived while it was loading', async () => {
     const { connectCore, useStore } = await import('./store');
     const ready = deferred<any>();
     bus.call = (method: string) => (method === 'snapshot' ? Promise.reject(new Error('点声核心未运行')) : Promise.resolve(NOTES));
@@ -70,9 +73,106 @@ describe('connectCore', () => {
     const done = connectCore();
     await Promise.resolve();
     bus.handler!('state', { phase: 'processing', message: '' });
-    ready.resolve(snap('idle'));
+    ready.resolve(snap('idle', { destination: 'notes', live_text: '启动时的旧文字' }));
     await done;
-    expect(useStore.getState().state.phase).toBe('processing');
+    expect(useStore.getState()).toMatchObject({ mode: 'input', liveText: '', state: { phase: 'error', message: '点声核心连接异常，正在重试…' } });
+  });
+
+  it('never replays core_ready after receiving a current ready, and retries the failed snapshot', async () => {
+    const { connectCore, useStore } = await import('./store');
+    const snapshot = deferred<any>();
+    let attempts = 0;
+    bus.call = (method: string) => method === 'snapshot'
+      ? ++attempts === 1 ? snapshot.promise : Promise.resolve(snap('recording', { destination: 'notes', live_text: '当前文字' }))
+      : Promise.resolve(NOTES);
+    bus.ready = vi.fn(() => Promise.resolve(snap('idle', { destination: 'present', live_text: '旧文字' })));
+    const done = connectCore();
+    bus.handler!('ready', snap('recording', { destination: 'notes', live_text: '当前文字' }));
+    snapshot.reject(new Error('点声核心响应超时'));
+    await done;
+    expect(bus.ready).not.toHaveBeenCalled();
+    expect(useStore.getState()).toMatchObject({ coreDown: null, mode: 'notes', liveText: '当前文字',
+      state: { phase: 'error', message: '点声核心连接异常，正在重试…' } });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(attempts).toBe(2);
+    expect(useStore.getState()).toMatchObject({ mode: 'notes', liveText: '当前文字', state: { phase: 'recording' } });
+  });
+
+  it('uses the startup cache once for the first screen but keeps retrying for a current snapshot', async () => {
+    const { connectCore, useStore } = await import('./store');
+    let attempts = 0;
+    bus.call = (method: string) => method === 'snapshot'
+      ? ++attempts < 3 ? Promise.reject(new Error('点声核心响应超时')) : Promise.resolve(snap('recording', { destination: 'notes' }))
+      : Promise.resolve(NOTES);
+    bus.ready = vi.fn(() => Promise.resolve(snap('idle', { version: '启动缓存', destination: 'present' })));
+    await connectCore();
+    expect(useStore.getState()).toMatchObject({ ready: true, version: '启动缓存', mode: 'present', state: { phase: 'error' } });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(bus.ready).toHaveBeenCalledTimes(1);
+    expect(useStore.getState().state.phase).toBe('error');
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(attempts).toBe(3);
+    expect(useStore.getState()).toMatchObject({ mode: 'notes', state: { phase: 'recording' } });
+  });
+
+  it.each([
+    ['ready', true], ['ready', false], ['state', true], ['state', false],
+  ] as const)('keeps a newer %s while core_status is pending (running: %s)', async (event, running) => {
+    const { connectCore, useStore } = await import('./store');
+    const status = deferred<any>();
+    bus.call = (method: string) => method === 'snapshot' ? Promise.reject(new Error('点声核心响应超时')) : Promise.resolve(NOTES);
+    bus.status = () => status.promise;
+    const done = connectCore();
+    for (let i = 0; i < 8; i++) await Promise.resolve();
+    bus.handler!(event, event === 'ready' ? snap('recording') : { phase: 'recording', message: '' });
+    status.resolve({ running, ready: false, down: running ? null : { message: '先前的退出原因' } });
+    await done;
+    expect(useStore.getState()).toMatchObject({ coreDown: null, state: { phase: 'recording', message: '' } });
+  });
+
+  it('stops after 60 failed snapshots and no longer says it is retrying', async () => {
+    const { connectCore, useStore } = await import('./store');
+    let attempts = 0;
+    bus.call = (method: string) => {
+      if (method !== 'snapshot') return Promise.resolve(NOTES);
+      attempts++;
+      return Promise.reject(new Error('点声核心响应超时'));
+    };
+    await connectCore();
+    await vi.advanceTimersByTimeAsync(59000);
+    expect(attempts).toBe(60);
+    expect(useStore.getState().state).toMatchObject({ phase: 'error', message: '点声核心连接异常，请稍后重试' });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(attempts).toBe(60);
+  });
+
+  it('loads the notes once the core answers, when the page came up before it', async () => {
+    // Real PC 2026-11-01: the page asked for the notes once, before the core ran, and 最近笔记
+    // said 还没有笔记 with two notes on disk.
+    const { connectCore, useStore } = await import('./store');
+    const note = { id: 'a', created: 1, text: '记一条', title: '记一条', source: '', tags: [] };
+    let up = false;
+    bus.call = (method: string) => !up ? Promise.reject(new Error('点声核心未运行'))
+      : Promise.resolve(method === 'snapshot' ? snap('idle') : { ...NOTES, items: [note] });
+    await connectCore();
+    expect(useStore.getState().notes).toEqual([]);
+    up = true;
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(useStore.getState().notes).toEqual([note]);
+    expect(useStore.getState().notices.filter((n) => n.text.includes('未运行'))).toEqual([]);
+  });
+
+  it('a core that only comes up after the snapshots gave up still brings the notes', async () => {
+    const { connectCore, useStore } = await import('./store');
+    const note = { id: 'a', created: 1, text: '记一条', title: '记一条', source: '', tags: [] };
+    let up = false;
+    bus.call = () => up ? Promise.resolve({ ...NOTES, items: [note] }) : Promise.reject(new Error('点声核心未运行'));
+    await connectCore();
+    await vi.advanceTimersByTimeAsync(60000);
+    up = true;
+    bus.handler!('ready', snap('idle'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(useStore.getState().notes).toEqual([note]);
   });
 
   it('later events are applied normally once the snapshot is in', async () => {
@@ -97,6 +197,36 @@ describe('core exit', () => {
     expect(useStore.getState()).toMatchObject({ coreDown: null, state: { phase: 'idle' } });
     bus.handler!('fatal', '另一个点声核心正在运行');
     expect(useStore.getState()).toMatchObject({ coreDown: '另一个点声核心正在运行', state: { phase: 'error' } });
+  });
+});
+
+describe('core down before the page loaded (WP4 core_status)', () => {
+  it('a page that loads after the core went down shows why, from the shell', async () => {
+    const { connectCore, useStore } = await import('./store');
+    bus.call = (method: string) => (method === 'snapshot' ? Promise.reject(new Error('点声核心未运行')) : Promise.resolve(NOTES));
+    bus.ready = () => Promise.resolve(null);
+    bus.status = () => Promise.resolve({ running: false, ready: false, down: { code: 3, restarting: false, message: '另一个点声核心正在运行' } });
+    await connectCore();
+    expect(useStore.getState()).toMatchObject({ coreDown: '另一个点声核心正在运行', coreRestarting: false, state: { phase: 'error', message: '另一个点声核心正在运行' } });
+  });
+
+  it('a running core (or no reason) leaves the page as it was', async () => {
+    const { connectCore, useStore } = await import('./store');
+    bus.call = (method: string) => (method === 'snapshot' ? Promise.reject(new Error('点声核心响应超时')) : Promise.resolve(NOTES));
+    bus.status = () => Promise.resolve({ running: true, ready: false, down: null });
+    await connectCore();
+    expect(useStore.getState().coreDown).toBeNull();
+  });
+
+  it("a core_exit carries the shell's reason, preferred over the generic words", async () => {
+    const { connectCore, useStore } = await import('./store');
+    bus.call = (method: string) => Promise.resolve(method === 'snapshot' ? snap('idle') : NOTES);
+    await connectCore();
+    bus.handler!('core_exit', { code: 3, restarting: false, message: '另一个点声核心正在运行' });
+    expect(useStore.getState()).toMatchObject({ coreDown: '另一个点声核心正在运行', state: { phase: 'error' } });
+    // An older shell without a message: the generic words.
+    bus.handler!('core_exit', { code: 1, restarting: true });
+    expect(useStore.getState().coreDown).toBe('点声核心意外退出，正在自动重启…');
   });
 });
 
@@ -155,9 +285,22 @@ describe('notices', () => {
     const { connectCore, useStore } = await import('./store');
     bus.call = (method: string) => Promise.resolve(method === 'snapshot' ? snap('idle') : NOTES);
     await connectCore();
-    bus.handler!('battery_alert', { percent: 18, instance: 'baseus:7b21e4d9', label: '倍思 #2' });
+    bus.handler!('battery_alert', { percent: 18, instance: 'baseus:7b21e4d9', label: 'BS-OH085 #2' });
     bus.handler!('battery_alert', { percent: 12 });
-    expect(useStore.getState().notices.map((n) => n.text)).toEqual(['倍思 #2 电量 18%，建议充电', '倍思电量 12%，建议充电']);
+    expect(useStore.getState().notices.map((n) => n.text)).toEqual(['BS-OH085 #2 电量 18%，建议充电', 'BS-OH085 电量 12%，建议充电']);
+  });
+});
+
+describe('devices', () => {
+  it('a device event carries the recording mode (the PV60 defaults to 单击切换)', async () => {
+    const { connectCore, useStore } = await import('./store');
+    bus.call = (method: string) => Promise.resolve(method === 'snapshot' ? snap('disconnected') : NOTES);
+    await connectCore();
+    expect(useStore.getState().deviceMode).toBe('hold');
+    bus.handler!('devices', { devices: [], selected: 'pv60', mode: 'toggle' });
+    expect(useStore.getState()).toMatchObject({ selected: 'pv60', deviceMode: 'toggle' });
+    bus.handler!('devices', { devices: [], selected: 'pv60' });  // an older core: the mode stays
+    expect(useStore.getState().deviceMode).toBe('toggle');
   });
 });
 
@@ -177,5 +320,40 @@ describe('phase timing', () => {
     vi.advanceTimersByTime(500);
     useStore.getState().apply(snap('processing') as any);
     expect(useStore.getState().phaseAt).toBe(started + 3000);
+  });
+
+  it('a PV60 recording counts from the moment its microphone is live, not from the warm-up', async () => {
+    const { connectCore, useStore } = await import('./store');
+    bus.call = (method: string) => Promise.resolve(method === 'snapshot' ? snap('idle') : NOTES);
+    await connectCore();
+    bus.handler!('state', { phase: 'recording', message: '', mic: 'warming' });
+    expect(useStore.getState().micAt).toBeNull();
+    vi.advanceTimersByTime(700);
+    bus.handler!('state', { phase: 'recording', message: '', mic: 'slow' });
+    expect(useStore.getState().micAt).toBeNull();
+    vi.advanceTimersByTime(300);
+    bus.handler!('state', { phase: 'recording', message: '', mic: 'live' });
+    const live = useStore.getState().micAt;
+    expect(live).toBe(useStore.getState().phaseAt + 1000);
+    vi.advanceTimersByTime(2000);
+    bus.handler!('state', { phase: 'recording', message: '正在收尾…', mic: 'live', tail: true });
+    expect(useStore.getState().micAt).toBe(live);
+    bus.handler!('state', { phase: 'processing', message: '' });
+    expect(useStore.getState().micAt).toBeNull();
+    // A Baseus recording (no mic state) is live at once.
+    bus.handler!('state', { phase: 'recording', message: '' });
+    expect(useStore.getState().micAt).toBe(useStore.getState().phaseAt);
+  });
+
+  it('remembers whether the shell restarts an exited core by itself', async () => {
+    const { connectCore, useStore } = await import('./store');
+    bus.call = (method: string) => Promise.resolve(method === 'snapshot' ? snap('idle') : NOTES);
+    await connectCore();
+    bus.handler!('core_exit', { code: 1, restarting: true });
+    expect(useStore.getState()).toMatchObject({ coreRestarting: true, coreDown: '点声核心意外退出，正在自动重启…' });
+    bus.handler!('core_exit', { code: 1, restarting: false });
+    expect(useStore.getState().coreRestarting).toBe(false);
+    bus.handler!('ready', snap('idle'));
+    expect(useStore.getState()).toMatchObject({ coreRestarting: false, coreDown: null });
   });
 });

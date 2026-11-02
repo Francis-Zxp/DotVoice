@@ -3,6 +3,7 @@
 Legacy installations remain read-only and explicitly require the API update.
 This adapter never binds UDP, opens serial/audio or starts another receiver.
 """
+import ctypes
 import json
 import ntpath
 import os
@@ -14,6 +15,22 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
+
+
+def powershell_exe():
+    """Windows PowerShell by full path, from the system directory Windows reports: the core can
+    run elevated, and CreateProcess looks for a bare 'powershell.exe' in the program's own folder
+    and the current folder before System32 (folders a non-elevated process may write to)."""
+    buffer = ctypes.create_unicode_buffer(260)
+    length = ctypes.windll.kernel32.GetSystemDirectoryW(buffer, len(buffer))
+    if not 0 < length < len(buffer):
+        length = ctypes.windll.kernel32.GetWindowsDirectoryW(buffer, len(buffer))
+        if not 0 < length < len(buffer):
+            raise OSError("无法确定 Windows 系统目录")
+        system = ntpath.join(buffer.value, "System32")
+    else:
+        system = buffer.value
+    return ntpath.join(system, "WindowsPowerShell", "v1.0", "powershell.exe")
 
 
 def probe_udp_owner(port):
@@ -30,12 +47,55 @@ def probe_udp_owner(port):
         "command=$proc.CommandLine} }); ConvertTo-Json -Compress -InputObject $items"
     )
     result = subprocess.run(
-        ["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
+        [powershell_exe(), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
         capture_output=True, text=True, encoding="utf-8", timeout=8,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=True,
     )
     value = json.loads(result.stdout.strip() or "[]")
     return value if isinstance(value, list) else [value]
+
+
+UPDATE_REQUIRED = "Tidepool 控制接口不可用；需要更新并启用接收器控制 API"
+# A resume while the receiver has not confirmed (or failed) the cancel of its last session. The
+# steps name the device page's own buttons: “恢复收音” and “暂停收音”, both always shown there.
+CANCEL_UNCONFIRMED = "Tidepool 仍在确认上一次取消；请稍后再点“恢复收音”，若一直如此，请先点“暂停收音”，再点“恢复收音”"
+CANCEL_FAILED = "Tidepool 上一次取消会话未成功；请先点“暂停收音”（会重新取消），再点“恢复收音”"
+USB_NOT_READY = "Tidepool 设备没有通过 USB 连接或连接刚刚变化；请检查连接后重试"
+BUSY = "Tidepool 接收器正忙，请稍后重试"
+
+
+class TidepoolRefused(RuntimeError):
+    """The receiver answered but refused: `code` is the HTTP status, `error` its own words."""
+
+    def __init__(self, message, code, error=None):
+        super().__init__(message)
+        self.code, self.error = code, error
+
+
+def refusal_message(code, error):
+    """Chinese for an HTTP refusal of the control API (tidepool_control.py's replies): only a
+    missing route (404) means the receiver predates the API; 409/400/403 are temporary."""
+    text = error if isinstance(error, str) else ""
+    if code == 404:
+        return UPDATE_REQUIRED
+    if code == 403:
+        return "Tidepool 接收器刚重启或授权已变化，请稍后重试"
+    if code == 400:
+        return "Tidepool 控制请求被拒绝或请求队列已满，请稍后重试"
+    if code == 409:
+        if text == "Cancellation not yet confirmed":
+            return CANCEL_UNCONFIRMED
+        if text == "USB control busy":
+            return BUSY
+        if text.startswith("USB"):
+            return USB_NOT_READY
+        if text == "expired":
+            return "Tidepool 接收器没有及时处理请求，请稍后重试"
+        if text == "Action not allowed":
+            return "Tidepool 接收器不支持该操作，可能需要更新接收器"
+        detail = re.sub(r"\s+", " ", text).strip()[:80]
+        return f"Tidepool 拒绝了该操作（{detail}）" if detail else "Tidepool 拒绝了该操作，请稍后重试"
+    return f"Tidepool 控制接口出错（HTTP {code}），请稍后重试"
 
 
 def matches_receiver(owner, receiver_path):
@@ -83,8 +143,19 @@ class TidepoolAdapter:
             if method == "GET" and result.get("receiver_pid") != endpoint.get("pid"):
                 raise ValueError("receiver identity changed")
             return result
+        except urllib.error.HTTPError as exc:
+            # The receiver answered (an HTTPError is also an OSError): say why, from its reply.
+            error = None
+            try:
+                body = json.loads(exc.read(4096))
+                error = body.get("error") if isinstance(body, dict) else None
+            except Exception:
+                pass   # no readable body: the status code alone decides
+            finally:
+                exc.close()
+            raise TidepoolRefused(refusal_message(exc.code, error), exc.code, error) from exc
         except (OSError, ValueError, KeyError, TypeError) as exc:
-            raise RuntimeError("Tidepool 控制接口不可用；需要更新并启用接收器控制 API") from exc
+            raise RuntimeError(UPDATE_REQUIRED) from exc
 
     def snapshot(self):
         receiver = self.root / "receiver" / "tidepool_receiver.py"
@@ -126,7 +197,8 @@ class TidepoolAdapter:
             # Only a missing or incompatible API needs the receiver update; a refused or
             # timed-out connection, or a receiver that just restarted, is temporary.
             cause = exc.__cause__
-            legacy = isinstance(cause, (FileNotFoundError, KeyError, urllib.error.HTTPError)) or (
+            legacy = isinstance(cause, (FileNotFoundError, KeyError)) or (
+                isinstance(cause, urllib.error.HTTPError) and cause.code == 404) or (
                 isinstance(cause, ValueError) and str(cause) in ("invalid endpoint", "unsuccessful response"))
             result["api_upgrade_required"] = legacy
             result["message"] = ("现有接收器需更新并启用控制 API；目前仅可查看进程，不能控制设备" if legacy
@@ -163,6 +235,12 @@ class TidepoolAdapter:
         before = self.request("GET", "/v1/status")
         if not before.get("fresh") or not before.get("control_supported"):
             raise RuntimeError("Tidepool 控制接口尚未就绪")
+        if action == "resume":
+            # The receiver refuses these with 409 'Cancellation not yet confirmed'; say which.
+            if before.get("cancel_error"):
+                raise RuntimeError(CANCEL_FAILED)
+            if before.get("cancel_pending") is True:
+                raise RuntimeError(CANCEL_UNCONFIRMED)
         result = self.request("POST", "/v1/control", {"action": action})
         if not result.get("ok"):
             raise RuntimeError("Tidepool 未确认控制操作")

@@ -90,7 +90,8 @@ export function SecretField({ name, label, placeholder = '粘贴 API Key' }: { n
               onChange={(e) => setValue(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === 'Enter') save();
-                if (e.key === 'Escape' && saved) stop();
+                // Esc used here (back to the saved key) is not also a close of the wizard around it.
+                if (e.key === 'Escape' && saved) { e.preventDefault(); stop(); }
               }} />
             <button type="button" className="field-eye" aria-label={show ? '隐藏输入' : '显示输入'} title={show ? '隐藏' : '显示'}
               onClick={() => setShow(!show)}>{show ? <EyeOff size={14} /> : <Eye size={14} />}</button>
@@ -144,7 +145,7 @@ export function TextField({ value, onSave, label, placeholder, width = 280, nume
         onChange={(e) => setDraft(e.target.value)} onBlur={commit}
         onKeyDown={(e) => {
           if (e.key === 'Enter') e.currentTarget.blur();
-          if (e.key === 'Escape') { skip.current = true; setDraft(value); e.currentTarget.blur(); }
+          if (e.key === 'Escape') { e.preventDefault(); skip.current = true; setDraft(value); e.currentTarget.blur(); }
         }} />
       <AnimatePresence>
         {ok && (
@@ -286,7 +287,7 @@ export function ComboEditor({ combo, custom, onSave, onReset, startRecording }: 
               onChange={(e) => setText(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === 'Enter') saveTyped();
-                if (e.key === 'Escape') setMode('view');
+                if (e.key === 'Escape') { e.preventDefault(); setMode('view'); }
               }} />
             <button className="btn btn-primary btn-sm" disabled={!text.trim()} onClick={saveTyped}>保存</button>
             <button className="btn btn-ghost btn-sm" onClick={() => setMode('view')}>取消</button>

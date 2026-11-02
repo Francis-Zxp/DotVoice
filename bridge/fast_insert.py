@@ -89,11 +89,29 @@ class _INPUT(c.Structure):
     _fields_ = [('type', w.DWORD), ('u', _INPUTUNION)]
 
 
+# Typed as a space: other line and field breaks (a relay's reply may carry them).
+_AS_SPACE = frozenset('\t\x0b\x0c\x1c\x1d\x1e\x1f\x85\u2028\u2029')
+
+
+def typeable(text):
+    """What key_events types: line breaks and the other breaks above become spaces; every other
+    control character (C0, DEL, C1: \\b deletes, \\x1b closes a dialog, \\x03 is Ctrl+C in a
+    terminal, \\x16 pastes) and lone surrogates (unencodable) are dropped. Format characters
+    (ZWJ, ZWNJ, variation selectors) stay: emoji sequences and some scripts need them."""
+    kept = []
+    for ch in text.replace('\r\n', '\n').replace('\r', '\n'):
+        if ch == '\n' or ch in _AS_SPACE:
+            kept.append(' ')
+        elif not (ch < ' ' or '\x7f' <= ch <= '\x9f' or '\ud800' <= ch <= '\udfff'):
+            kept.append(ch)
+    return ''.join(kept)
+
+
 def key_events(text):
-    """UTF-16 text strokes only. Inline line breaks as spaces so dictation cannot submit;
-    the result and saved note still retain the original multiline text."""
+    """UTF-16 text strokes only. Inline line breaks as spaces so dictation cannot submit, and
+    no control characters (typeable); the result and saved note still retain the original text."""
     events = []
-    for ch in text.replace('\r\n', '\n').replace('\r', '\n').replace('\n', ' '):
+    for ch in typeable(text):
         data = ch.encode('utf-16-le')
         for i in range(0, len(data), 2):
             unit = int.from_bytes(data[i:i + 2], 'little')

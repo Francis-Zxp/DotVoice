@@ -1,8 +1,9 @@
 //! Live shell icons.
 //!
 //! DotVoice's own shortcuts (Desktop, Start menu, taskbar pins) light the same
-//! dot as the tray — the dot of the d in the mark: green = ready, red = paused /
-//! error, white (unlit) = not running. There is no overlay badge, so each place
+//! dot as the tray — the dot of the d in the mark: green = ready (recording
+//! included), grey = paused or unplugged, red = should work and does not (an
+//! arming error, the core down), white (unlit) = not running. There is no overlay badge, so each place
 //! shows exactly one light. (A folder can be marked plain; none is today.) Only `.lnk` files that launch *this* DotVoice.exe and still show
 //! DotVoice's own icon are touched; a shortcut the user re-iconed is left alone.
 //!
@@ -46,9 +47,10 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXICON, SM_CXSMICON};
 
-const READY_ICO: &[u8] = include_bytes!("../icons/shortcut-online.ico");
-const PAUSED_ICO: &[u8] = include_bytes!("../icons/shortcut-offline.ico");
-const IDLE_ICO: &[u8] = include_bytes!("../icons/shortcut-idle.ico");
+const READY_ICO: &[u8] = include_bytes!("../icons/shortcut-ready.ico");
+const PAUSED_ICO: &[u8] = include_bytes!("../icons/shortcut-paused.ico");
+const ERROR_ICO: &[u8] = include_bytes!("../icons/shortcut-error.ico");
+const EXITED_ICO: &[u8] = include_bytes!("../icons/shortcut-exited.ico");
 
 /// Quiet time before a state is written: short flaps (a reconnect, a quick
 /// pause/resume) never touch the disk or make the desktop repaint.
@@ -60,16 +62,21 @@ const EXIT_WAIT: Duration = Duration::from_millis(1500);
 pub enum Live {
     Ready,
     Paused,
+    Error,
     Exited,
 }
 
 impl Live {
-    /// Same split as the tray dot: an armed session is ready, anything else is paused.
+    pub const ALL: [Live; 4] = [Live::Ready, Live::Paused, Live::Error, Live::Exited];
+
+    /// The status light for a session phase, shared with the tray: an armed session is
+    /// ready (recording too: the capsule shows that), an arming error or a core that is
+    /// down ("core_down", the shell's own report) is red, anything else is paused.
     pub fn from_phase(phase: &str) -> Self {
-        if matches!(phase, "idle" | "starting" | "recording" | "processing") {
-            Live::Ready
-        } else {
-            Live::Paused
+        match phase {
+            "idle" | "starting" | "recording" | "processing" => Live::Ready,
+            "error" | "core_down" => Live::Error,
+            _ => Live::Paused,
         }
     }
 
@@ -77,7 +84,8 @@ impl Live {
         match self {
             Live::Ready => ("ready", READY_ICO),
             Live::Paused => ("paused", PAUSED_ICO),
-            Live::Exited => ("idle", IDLE_ICO),
+            Live::Error => ("error", ERROR_ICO),
+            Live::Exited => ("idle", EXITED_ICO),
         }
     }
 }
@@ -236,9 +244,9 @@ impl Worker {
     fn apply(&mut self, target: Target) -> usize {
         let icon = match target {
             Target::Live(live) => {
-                // All three are written up front so exit never waits on a disk write.
+                // All of them are written up front so exit never waits on a disk write.
                 let mut wanted = None;
-                for state in [Live::Ready, Live::Paused, Live::Exited] {
+                for state in Live::ALL {
                     let path = self.icon_file(state);
                     if state == live {
                         wanted = path;
@@ -287,7 +295,7 @@ impl Worker {
     /// Icons from an older DotVoice build (different content hash).
     fn remove_stale_icons(&self) {
         let Some(dir) = &self.icon_dir else { return };
-        let keep: Vec<String> = [Live::Ready, Live::Paused, Live::Exited]
+        let keep: Vec<String> = Live::ALL
             .iter()
             .map(|l| {
                 let (name, bytes) = l.icon();
@@ -652,7 +660,7 @@ fn ico_entry(ico: &[u8], want: u32) -> Option<Vec<u8>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn ico_sizes(ico: &[u8]) -> Vec<u32> {
@@ -662,20 +670,57 @@ mod tests {
 
     #[test]
     fn phases_map_like_the_tray_dot() {
+        // Recording keeps the ready light: the capsule shows the recording.
         for phase in ["idle", "starting", "recording", "processing"] {
             assert_eq!(Live::from_phase(phase), Live::Ready);
         }
-        for phase in ["disconnected", "error", ""] {
+        // Paused (or the receiver unplugged) is not an error any more.
+        for phase in ["disconnected", ""] {
             assert_eq!(Live::from_phase(phase), Live::Paused);
+        }
+        for phase in ["error", "core_down"] {
+            assert_eq!(Live::from_phase(phase), Live::Error);
+        }
+    }
+
+    /// The colour of the status light (the LED in the dot of the d) in an icon's largest entry.
+    pub(crate) fn led(ico: &[u8]) -> [u8; 3] {
+        let image = Image::from_bytes(ico).unwrap();
+        // The dot's centre on the 256 master (glyph(): 78,54 shifted by 13.5,7.5), scaled.
+        let scale = image.width() as f64 / 256.0;
+        let (x, y) = ((91.5 * scale) as u32, (61.5 * scale) as u32);
+        let at = ((y * image.width() + x) * 4) as usize;
+        let rgba = image.rgba();
+        [rgba[at], rgba[at + 1], rgba[at + 2]]
+    }
+
+    pub(crate) fn tone(rgb: [u8; 3]) -> &'static str {
+        let [r, g, b] = rgb.map(i32::from);
+        if r.min(g).min(b) > 230 {
+            "white"
+        } else if (r - g).abs() < 24 && (g - b).abs() < 24 {
+            "grey"
+        } else if g > r + 60 && g > b + 40 {
+            "green"
+        } else if r > g + 80 && r > b + 80 {
+            "red"
+        } else {
+            "other"
         }
     }
 
     #[test]
+    fn shortcut_lights_are_green_grey_red_and_white() {
+        let tones: Vec<_> = Live::ALL.iter().map(|l| tone(led(l.icon().1))).collect();
+        assert_eq!(tones, ["green", "grey", "red", "white"], "ready, paused, error, not running");
+    }
+
+    #[test]
     fn shortcut_icons_cover_every_shell_size() {
-        for ico in [READY_ICO, PAUSED_ICO, IDLE_ICO] {
+        for ico in [READY_ICO, PAUSED_ICO, ERROR_ICO, EXITED_ICO] {
             assert_eq!(ico_sizes(ico), vec![16, 20, 24, 32, 40, 48, 64, 128, 256]);
         }
-        let names: Vec<_> = [Live::Ready, Live::Paused, Live::Exited]
+        let names: Vec<_> = Live::ALL
             .iter()
             .map(|l| {
                 let (name, bytes) = l.icon();
@@ -683,12 +728,14 @@ mod tests {
             })
             .collect();
         assert!(names[0].starts_with("dotvoice-ready-") && names[0].ends_with(".ico"));
-        assert_ne!(names[0], names[1]);
+        for (i, name) in names.iter().enumerate() {
+            assert!(!names[i + 1..].contains(name), "{name} is used twice");
+        }
     }
 
     #[test]
     fn tray_gets_the_entry_for_its_size() {
-        let tray = include_bytes!("../icons/status-online.ico");
+        let tray = include_bytes!("../icons/status-ready.ico");
         for (want, got) in [(16, 16), (20, 20), (24, 24), (30, 32), (32, 32), (48, 48), (96, 64)] {
             let single = ico_entry(tray, want).unwrap();
             assert_eq!(ico_sizes(&single), vec![got], "want {want}");
@@ -755,7 +802,7 @@ mod tests {
         assert_eq!(path_key(Path::new(&icon_of(&foreign).0)), path_key(&other), "foreign shortcut untouched");
         assert_eq!(icon_of(&custom), (custom_icon.to_string_lossy().to_string(), 4), "user icon untouched");
         assert!(!icons.join("dotvoice-ready-00000000.ico").exists(), "stale icon removed");
-        assert_eq!(std::fs::read_dir(&icons).unwrap().count(), 3);
+        assert_eq!(std::fs::read_dir(&icons).unwrap().count(), 4, "one icon per state");
 
         worker.settle(Some(true), Some(Live::Paused));
         assert!(name_of(&installed).starts_with("dotvoice-paused-"));

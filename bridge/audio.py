@@ -1,4 +1,4 @@
-"""WinMM capture of the named Baseus input. PCM stays in memory."""
+"""WinMM capture of a pen's named input (Baseus or Hanvon PV60). PCM stays in memory."""
 import ctypes as c
 from ctypes import wintypes as w
 import threading
@@ -6,6 +6,7 @@ import time
 
 RATE = 16000
 CHUNK_BYTES = 1600  # 50 ms, S16LE mono
+CHUNK_SECONDS = CHUNK_BYTES / (RATE * 2)
 STALL_CHECK = 2.0      # s without a buffer: make sure the receiver is still plugged in
 STALL_LIMIT = 8.0      # s without a buffer from a receiver that is still there: give up
 PRESENCE_EVERY = 10.0  # s between identity re-checks while data flows
@@ -43,9 +44,14 @@ for name in ["waveInStart", "waveInReset", "waveInClose"]:
     getattr(win, name).argtypes = [c.c_void_p]
 
 
-def check(result, operation):
+def label(device, what):
+    """'BS-OH085 麦克风' / 'PV60 的麦克风' (and '…音频') for messages."""
+    return ('PV60 的' if device == 'pv60' else 'BS-OH085 ') + what
+
+
+def check(result, operation, device='baseus'):
     if result:
-        raise RuntimeError(f"倍思音频 {operation} 失败，Windows 错误 {result}")
+        raise RuntimeError(f"{label(device, '音频')} {operation} 失败，Windows 错误 {result}")
 
 
 def interface_path(index):
@@ -111,6 +117,13 @@ def find_device(device='baseus', parent=None, tree=None):
     return matches[0]
 
 
+def began_at(now, ready, k, size):
+    """When the k-th of `ready` filled buffers (oldest first, k from 0) began, `size` bytes long:
+    the newest has just filled (the capture loop looks every 5 ms), the ones before it - waiting
+    after a stall - one buffer length apart."""
+    return now - (ready - 1 - k) * CHUNK_SECONDS - size / (RATE * 2)
+
+
 class StallWatch:
     """When a capture that stopped returning buffers has failed.
 
@@ -121,8 +134,8 @@ class StallWatch:
     still plugged in gets until STALL_LIMIT to resume. `present` raises when it is gone.
     """
 
-    def __init__(self, present, clock=time.monotonic):
-        self.present, self.clock = present, clock
+    def __init__(self, present, clock=time.monotonic, name='BS-OH085 麦克风'):
+        self.present, self.clock, self.name = present, clock, name
         self.last_data = self.last_presence = clock()
 
     def data(self):
@@ -141,12 +154,14 @@ class StallWatch:
             self.last_presence = now
             self.present()
         if silent > STALL_LIMIT:
-            raise RuntimeError("倍思麦克风停止返回数据，请重连接收器")
+            raise RuntimeError(f"{self.name}停止返回数据，请重连接收器")
 
 
 class AudioCapture:
-    def __init__(self, callback, on_error, device='baseus', target=None, settle=SETTLE):
+    def __init__(self, callback, on_error, device='baseus', target=None, settle=SETTLE, timed=False):
         self.callback, self.on_error = callback, on_error
+        # timed: callback(pcm, began) - when the buffer's first sample was captured (monotonic)
+        self.timed = timed
         self.device = device
         # target = {'id', 'parent'} from bridge.instances: record from that receiver.
         self.target = target
@@ -156,13 +171,14 @@ class AudioCapture:
         self.ready = threading.Event()
         self.thread = None
         self.error = None
+        self.endpoint = None  # {'index', 'name', 'path'} once opened (diagnostics)
 
     def start(self):
         self.thread = threading.Thread(target=self._run, name="baseus-audio", daemon=True)
         self.thread.start()
         if not self.ready.wait(5):
             self.close()
-            raise RuntimeError("倍思麦克风启动超时")
+            raise RuntimeError(label(self.device, '麦克风') + "启动超时")
         if self.error:
             raise RuntimeError(self.error)
 
@@ -170,37 +186,47 @@ class AudioCapture:
         handle = c.c_void_p()
         headers, buffers = [], []
         try:
-            index, _ = find_device(self.device, self.parent)
+            index, name = find_device(self.device, self.parent)
+            try:
+                path = interface_path(index)
+            except Exception:
+                path = None
+            self.endpoint = {'index': index, 'name': name, 'path': path}
             fmt = Format(1, 1, RATE, RATE * 2, 2, 16, 0)
-            check(win.waveInOpen(c.byref(handle), index, c.byref(fmt), 0, 0, 0), "open")
+            check(win.waveInOpen(c.byref(handle), index, c.byref(fmt), 0, 0, 0), "open", self.device)
             for _ in range(8):
                 buf = c.create_string_buffer(CHUNK_BYTES)
                 buffers.append(buf)
                 header = Header(c.addressof(buf), CHUNK_BYTES, 0, 0, 0, 0, None, 0)
-                check(win.waveInPrepareHeader(handle, c.byref(header), c.sizeof(header)), "prepare")
+                check(win.waveInPrepareHeader(handle, c.byref(header), c.sizeof(header)), "prepare", self.device)
                 headers.append(header)
-                check(win.waveInAddBuffer(handle, c.byref(header), c.sizeof(header)), "queue")
-            check(win.waveInStart(handle), "start")
+                check(win.waveInAddBuffer(handle, c.byref(header), c.sizeof(header)), "queue", self.device)
+            check(win.waveInStart(handle), "start", self.device)
             began = time.monotonic()
             # Unplugging is caught within STALL_CHECK; the periodic identity re-check
             # only guards a different device reusing the name.
-            watch = StallWatch(self._check_present)
+            watch = StallWatch(self._check_present, name=label(self.device, '麦克风'))
             self.ready.set()
             # WinMM fills input buffers in the order they were queued: take them in that order
             # too, or after a stall (6, 7 and 0 done) the newest 50 ms would be sent first.
             cursor = 0
             while not self.stopped.is_set():
-                for _ in headers:   # at most one lap per pass
+                ready = 0  # filled buffers waiting, oldest first (more than one after a stall)
+                while ready < len(headers) and headers[(cursor + ready) % len(headers)].flags & 1:
+                    ready += 1
+                now = time.monotonic()
+                for k in range(ready):   # at most one lap per pass
                     header = headers[cursor]
-                    if not header.flags & 1:
-                        break
                     pcm = c.string_at(header.data, header.recorded)
                     watch.data()
                     # Device opening can generate a transient; don't send it as speech.
                     if watch.last_data - began >= self.settle and pcm:
-                        self.callback(pcm)
+                        if self.timed:
+                            self.callback(pcm, began_at(now, ready, k, len(pcm)))
+                        else:
+                            self.callback(pcm)
                     header.recorded = 0
-                    check(win.waveInAddBuffer(handle, c.byref(header), c.sizeof(header)), "requeue")
+                    check(win.waveInAddBuffer(handle, c.byref(header), c.sizeof(header)), "requeue", self.device)
                     cursor = (cursor + 1) % len(headers)
                 watch.check()
                 self.stopped.wait(0.005)

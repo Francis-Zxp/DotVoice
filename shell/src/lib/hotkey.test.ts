@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { accelerator } from './hotkey';
+import { accelerator, sameAccelerator } from './hotkey';
 
 const press = (code: string, mods: Partial<Record<'ctrlKey' | 'altKey' | 'shiftKey' | 'metaKey', boolean>> = {}) =>
   accelerator({ code, ctrlKey: false, altKey: false, shiftKey: false, metaKey: false, ...mods });
@@ -24,5 +24,16 @@ describe('global shortcut accelerator', () => {
     expect(press('Tab')).toBeNull();
     expect(press('Tab', { shiftKey: true })).toBeNull();
     expect(press('Tab', { ctrlKey: true, shiftKey: true })).toBe('Ctrl+Shift+Tab');
+  });
+});
+
+describe('one shortcut, one job (B33)', () => {
+  it('finds the same combination however it is written', () => {
+    expect(sameAccelerator('Ctrl+Alt+M', 'Ctrl+Alt+M')).toBe(true);
+    expect(sameAccelerator('ctrl+alt+m', 'Alt+Ctrl+M')).toBe(true);
+    expect(sameAccelerator('Win+F13', 'Super+F13')).toBe(true);
+    expect(sameAccelerator('Ctrl+Alt+M', 'Ctrl+Shift+M')).toBe(false);
+    expect(sameAccelerator('', '')).toBe(false);
+    expect(sameAccelerator('F13', undefined)).toBe(false);
   });
 });

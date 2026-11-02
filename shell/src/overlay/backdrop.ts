@@ -5,12 +5,10 @@
 import { invoke } from '@tauri-apps/api/core';
 import { inTauri } from '../lib/bridge';
 
-const WIDTH = 300; // backdrop copy width in pixels (the window is 500 logical px wide)
-
 export async function captureBackdrop(): Promise<HTMLCanvasElement | null> {
   try {
     if (!inTauri) return previewCapture();
-    const buffer = await invoke<ArrayBuffer>('overlay_backdrop', { width: WIDTH });
+    const buffer = await invoke<ArrayBuffer>('overlay_backdrop', { width: Math.round(innerWidth) });
     const view = new DataView(buffer);
     const w = view.getUint32(0, true), h = view.getUint32(4, true);
     if (!w || !h || buffer.byteLength < 8 + w * h * 4) return null;
@@ -25,8 +23,45 @@ export async function captureBackdrop(): Promise<HTMLCanvasElement | null> {
 }
 
 export interface Tone {
-  light: number; // mean luminance 0..1
+  mean: number; // linear luminance 0..1
+  p10: number;
+  p90: number;
   busy: number;  // 0 calm .. 1 busy (text, edges, photos)
+  color?: [number, number, number]; // mean backdrop colour, encoded sRGB 0..1
+}
+
+const linear = (v: number) => v <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4;
+const encoded = (v: number) => v <= .0031308 ? v * 12.92 : 1.055 * v ** (1 / 2.4) - .055;
+const channels = Float64Array.from({ length: 256 }, (_, i) => linear(i / 255));
+export const linearLuminance = (r: number, g: number, b: number) => .2126 * linear(r / 255) + .7152 * linear(g / 255) + .0722 * linear(b / 255);
+export type Ink = 'dark' | 'light';
+// These are the weakest opaque hint colours used by .capsule[data-ink].
+export const HINT_LUMINANCE = { dark: linearLuminance(52, 57, 70), light: linearLuminance(238, 240, 247) };
+export interface Material { ink: Ink; tint: [number, number, number, number]; interiorVeil: number; minLuminance: number; maxLuminance: number }
+
+export function material(t: Tone, small: boolean, themeInk: Ink, previous: Ink): Material {
+  const color = t.color?.map(linear) ?? [t.mean, t.mean, t.mean];
+  const chroma = t.color ? Math.max(...t.color) - Math.min(...t.color) : 0;
+  // Neutral scenes need a wash even when contrast is already safe; photos keep their colour.
+  const neutral = Math.max(0, 1 - chroma / .24);
+  const veil = (.18 + .06 * t.mean) * neutral;
+  // Bright document text needs an even interior without washing out the lens rim.
+  const interiorVeil = .9 * Math.max(0, Math.min(1, (t.mean - .65) / .2)) * neutral;
+  const candidate = (ink: Ink): Material => {
+    const dark = ink === 'dark', hint = HINT_LUMINANCE[ink];
+    const minLuminance = dark ? 4.8 * (hint + .05) - .05 : 0;
+    const maxLuminance = dark ? 1 : (hint + .05) / 4.8 - .05;
+    const tint = color.map(c => encoded(dark ? .82 + c * .18 : c * .08)) as [number, number, number];
+    const tintY = linearLuminance(...tint.map(c => c * 255) as [number, number, number]);
+    const bg = dark ? t.p10 : t.p90, bound = dark ? minLuminance : maxLuminance;
+    const needsTint = dark ? bg < bound : bg > bound;
+    const floor = needsTint ? Math.max(0, (bound - bg) / (tintY - bg || 1)) : 0;
+    return { ink, tint: [...tint, Math.min(1, Math.max(veil, floor))], interiorVeil, minLuminance, maxLuminance };
+  };
+  if (!small) return candidate(themeInk);
+  const current = candidate(previous), other = candidate(previous === 'dark' ? 'light' : 'dark');
+  // Prefer the clearer material; a small hysteresis prevents flips on similar backdrops.
+  return other.tint[3] + .08 < current.tint[3] ? other : current;
 }
 
 /* What the glass sits on, for adaptive tint and shadow (Liquid Glass keeps its
@@ -34,25 +69,61 @@ export interface Tone {
    content, less over calm content). `rect` is in window CSS pixels. */
 export function sampleTone(image: HTMLCanvasElement, rect: { x: number; y: number; w: number; h: number }): Tone {
   const sx = image.width / innerWidth, sy = image.height / innerHeight;
-  const x = Math.max(0, Math.floor(rect.x * sx)), y = Math.max(0, Math.floor(rect.y * sy));
+  const x = Math.max(0, Math.min(image.width - 1, Math.floor(rect.x * sx))), y = Math.max(0, Math.min(image.height - 1, Math.floor(rect.y * sy)));
   const w = Math.max(1, Math.min(image.width - x, Math.ceil(rect.w * sx)));
   const h = Math.max(1, Math.min(image.height - y, Math.ceil(rect.h * sy)));
   try {
     const data = image.getContext('2d', { willReadFrequently: true })!.getImageData(x, y, w, h).data;
     let sum = 0, sq = 0, edge = 0, n = 0, previous = -1;
+    const color = [0, 0, 0];
+    const histogram = new Uint32Array(1024);
     for (let i = 0; i < data.length; i += 4) {
-      const l = (data[i] * .2126 + data[i + 1] * .7152 + data[i + 2] * .0722) / 255;
+      const l = .2126 * channels[data[i]] + .7152 * channels[data[i + 1]] + .0722 * channels[data[i + 2]];
       sum += l; sq += l * l; n++;
+      for (let c = 0; c < 3; c++) color[c] += channels[data[i + c]];
+      histogram[Math.round(l * 1023)]++;
       if (previous >= 0 && (i / 4) % w) edge += Math.abs(l - previous);
       previous = l;
     }
     const mean = sum / n;
     const spread = Math.sqrt(Math.max(0, sq / n - mean * mean));
     const busy = Math.min(1, spread * 2.2 + (edge / n) * 9);
-    return { light: mean, busy };
+    const percentile = (p: number) => {
+      let count = 0;
+      for (let k = 0; k < histogram.length; k++) if ((count += histogram[k]) >= n * p) return k / 1023;
+      return 1;
+    };
+    return { mean, p10: percentile(.1), p90: percentile(.9), busy, color: color.map(c => encoded(c / n)) as [number, number, number] };
   } catch {
-    return { light: .5, busy: .3 };
+    return { mean: .5, p10: 0, p90: 1, busy: .3 };
   }
+}
+
+const textureCache = new WeakMap<HTMLCanvasElement, { sharp: HTMLCanvasElement; soft: HTMLCanvasElement; thick: HTMLCanvasElement }>();
+/** Bake once per capture, with clamped edges so a blur cannot pull in transparent pixels. */
+export function glassTextures(image: HTMLCanvasElement) {
+  const cached = textureCache.get(image);
+  if (cached) return cached;
+  const { width: w, height: h } = image, perCss = w / innerWidth, pad = Math.ceil(64 * perCss);
+  const source = document.createElement('canvas');
+  source.width = w + pad * 2; source.height = h + pad * 2;
+  const s = source.getContext('2d')!;
+  s.drawImage(image, pad, pad);
+  s.drawImage(image, 0, 0, w, 1, pad, 0, w, pad);
+  s.drawImage(image, 0, h - 1, w, 1, pad, h + pad, w, pad);
+  s.drawImage(source, pad, 0, 1, source.height, 0, 0, pad, source.height);
+  s.drawImage(source, w + pad - 1, 0, 1, source.height, w + pad, 0, pad, source.height);
+  const bake = (blur: number, saturation: number, brightness = 1) => {
+    const c = document.createElement('canvas'); c.width = w; c.height = h;
+    const g = c.getContext('2d', { willReadFrequently: true })!;
+    g.filter = `blur(${blur * perCss}px) saturate(${saturation}) brightness(${brightness})`;
+    g.drawImage(source, -pad, -pad);
+    g.filter = 'none';
+    return c;
+  };
+  const textures = { sharp: bake(.5, 1.15), soft: bake(10, 1.15), thick: bake(12, 1.12) };
+  textureCache.set(image, textures);
+  return textures;
 }
 
 /* ── Browser preview only ─────────────────────────────────────────────── */
@@ -173,12 +244,12 @@ function paintPhoto(g: CanvasRenderingContext2D, w: number, h: number) {
 
 function previewCapture() {
   if (!desktop) return null;
-  const h = Math.round(desktop.height * WIDTH / desktop.width);
+  const width = Math.round(innerWidth), h = Math.round(desktop.height * width / desktop.width);
   const c = document.createElement('canvas');
-  c.width = WIDTH;
+  c.width = width;
   c.height = h;
   const g = c.getContext('2d', { willReadFrequently: true })!;
   g.imageSmoothingQuality = 'high';
-  g.drawImage(desktop, 0, 0, WIDTH, h);
+  g.drawImage(desktop, 0, 0, width, h);
   return c;
 }

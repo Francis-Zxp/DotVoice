@@ -212,7 +212,7 @@ SCHEMA = {
                 'anchor': _choice(*OVERLAY_ANCHORS), 'positions': _positions},
     'airmouse': {'enabled': _bool, 'skip_slideshow': _bool},
     'hotkeys': {'toggle_mode': _accelerator, 'arm_toggle': _accelerator},
-    'appearance': {'theme': _choice('system', 'light', 'dark', 'glass'), 'reduced_motion': _bool,
+    'appearance': {'theme': _choice('system', 'light', 'dark', 'glass', 'glass-light'), 'reduced_motion': _bool,
                    'live_shortcut': _bool},
     'present': {'tool': _choice('laser', 'spotlight', 'magnifier', 'mouse'), 'hide_cursor': _bool,
                 'zoom': _int_range(125, 400)},  # magnifier, percent

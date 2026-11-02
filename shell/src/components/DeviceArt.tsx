@@ -31,7 +31,7 @@ const FONT = '"Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei UI", sys
 
 const CSS = `
 .da{--da-k:0;overflow:visible}
-@media (prefers-color-scheme:dark){:root:not([data-theme="light"]) .da{--da-k:1}}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"],[data-theme="glass-light"]) .da{--da-k:1}}
 :root[data-theme="dark"] .da,:root[data-theme="glass"] .da{--da-k:1}
 .da .da-amb{opacity:calc(.78 + var(--da-k) * .22)}
 .da .da-con{opacity:calc(.72 + var(--da-k) * .28)}
@@ -350,7 +350,7 @@ export function ReceiverArt({ className, model = 'baseus' }: ArtProps & { model?
   const dual = model !== 'pv60';
   return (
     <svg viewBox="0 0 96 56" className={['da', className].filter(Boolean).join(' ')} role="img"
-      aria-label={dual ? '倍思 USB-A / Type-C 双头接收器插画' : '汉王 PV60 接收器插画'}>
+      aria-label={dual ? 'BS-OH085 USB-A / Type-C 双头接收器插画' : 'PV60 接收器插画'}>
       <Defs u={u} />
       <ellipse className="da-back" cx="48" cy="28" rx="48" ry="28" fill={`url(#${u}back)`} />
       <g transform={dual ? 'translate(48 28) rotate(-12) scale(1.12) translate(-31 -10.5)' : 'translate(48 28) rotate(-12) scale(1.3) translate(-20 -8.25)'}>
@@ -439,7 +439,7 @@ export function BaseusArt({ className, highlight }: ArtProps) {
     + `C${BE + 0.6} ${BH - 1} ${tw} ${n2(tcy + tm)} ${tw} ${tcy}C${tw} ${n2(tcy - tm)} ${BE + 0.6} 1 ${BE} 0Z`;
   return (
     <svg viewBox={PEN_BOX} className={['da', className].filter(Boolean).join(' ')} role="img"
-      aria-label={label('倍思 BS-OH085 翻页笔插画', part)}>
+      aria-label={label('BS-OH085 翻页笔插画', part)}>
       <Defs u={u} />
       <defs>
         {/* cross-section: far edge rolls away, crest highlight, flat top, near edge rolls into the wall, bounce */}
@@ -702,7 +702,7 @@ export function Pv60Art({ className, highlight }: ArtProps) {
   const swY = -bP(PK.sw), poY = -bP(PK.port); // far edge at the switch / port
   return (
     <svg viewBox={PEN_BOX} className={['da', className].filter(Boolean).join(' ')} role="img"
-      aria-label={label('汉王 PV60 翻页笔插画', part, PV60_SPOKEN)}>
+      aria-label={label('PV60 翻页笔插画', part, PV60_SPOKEN)}>
       <Defs u={u} />
       <defs>
         {/* matte soft-touch cross-section, black with a navy cast */}

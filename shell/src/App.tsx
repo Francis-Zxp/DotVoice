@@ -5,8 +5,9 @@ import { CoreBanner, PAGES, ReminderBanner, Sidebar, TitleBar, Toasts, type Page
 import { Boundary } from './components/Boundary';
 import { AppUpdateBanner } from './components/AppUpdate';
 import { SetupWizard } from './components/SetupWizard';
-import { ease, LiquidDefs } from './components/ui';
+import { ease, LiquidDefs, useReducedMotion } from './components/ui';
 import { call, isMock } from './lib/bridge';
+import { useGlassPolicy } from './lib/glassPolicy';
 import { connectCore, useStore } from './lib/store';
 import { BatteryPage } from './pages/BatteryPage';
 import { DevicesPage } from './pages/DevicesPage';
@@ -14,15 +15,19 @@ import { NotesPage } from './pages/NotesPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { VoicePage } from './pages/VoicePage';
 
+/* Theme, and reduced motion from the in-app switch or the Windows setting (followed while
+   running, like the capsule): CSS animations, motion components and the canvas waves all stop. */
 export function useAppearance() {
   const appearance = useStore((s) => s.prefs?.appearance);
+  const reduced = useReducedMotion();
+  useGlassPolicy(appearance);
   useEffect(() => {
     const root = document.documentElement;
     if (!appearance || appearance.theme === 'system') delete root.dataset.theme;
     else root.dataset.theme = appearance.theme;
-    root.classList.toggle('reduced', !!appearance?.reduced_motion);
-  }, [appearance]);
-  return !!appearance?.reduced_motion;
+    root.classList.toggle('reduced', reduced);
+  }, [appearance, reduced]);
+  return reduced;
 }
 
 export function App() {
@@ -89,7 +94,7 @@ export function App() {
                   exit={{ opacity: 0, transition: { duration: .09, ease: 'easeIn' } }}
                   transition={{ duration: .3, ease }}>
                   <Boundary name={page}>
-                    {page === 'voice' && <VoicePage onNotes={() => setPage('notes')} onDevices={() => setPage('devices')} />}
+                    {page === 'voice' && <VoicePage onNotes={() => setPage('notes')} />}
                     {page === 'notes' && <NotesPage />}
                     {page === 'devices' && <DevicesPage onSettings={() => setPage('settings')} />}
                     {page === 'battery' && <BatteryPage />}

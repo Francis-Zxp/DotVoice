@@ -25,7 +25,7 @@ not OpenLess; the class also sets partial_source = 'cloud') and "engine": "volc"
                                                 Windows refused the rest after some went in, or
                                                 refused them all (lock screen, UAC prompt). The
                                                 text is kept (the core copies it to the clipboard)
-  {"kind": "error", "message": <Chinese>}
+  {"kind": "error", "message": <Chinese>}         this recording only: session_error() says True
 """
 from collections import deque
 import threading
@@ -241,6 +241,12 @@ class CloudBackend(VoiceBackend):
     def close(self):
         self.cancel()
         self.connected = False
+
+    def session_error(self, event):
+        """Every error poll() returns belongs to its recording: the recogniser connects per
+        recording (network, server busy, a refused key, the watchdog), so the next press starts
+        afresh and the pens stay armed. Anything that is not an error event: False."""
+        return isinstance(event, dict) and event.get('kind') == 'error'
 
     # -- internals -------------------------------------------------------------------
     def _push(self, job, event, terminal=False):

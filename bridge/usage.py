@@ -1,11 +1,17 @@
 """Local telemetry and duration counters, never audio or recognized text."""
 import copy
 import json
+import re
 import time
 from pathlib import Path
 
 READ_RETRY = .25  # another program (antivirus, backup) briefly holding it
 UNREADABLE = (OSError, ValueError, KeyError, TypeError, AssertionError)
+# Counters change slowly: while armed or paused the file is rewritten at most this often, plus
+# at once when the voice is switched on or off and when a recording ends (session()).
+SAVE_EVERY = 600
+ARMED = ('idle', 'starting', 'recording', 'processing')
+LATENCY_KEY = re.compile(r'[a-z][a-z_]{0,31}')
 
 
 def _read(path):
@@ -42,6 +48,23 @@ def _saved_at(path, form='%Y-%m-%d %H:%M'):
 
 def _number(value):
     return value if isinstance(value, (int, float)) else 0
+
+
+def _latency(value):
+    """A session's latency breakdown (session_metrics 'latency') as kept: numbers (ms, counts) or
+    None under plain snake_case names, and the engine's label. Never any text from the session."""
+    if not isinstance(value, dict):
+        return None
+    kept = {}
+    for key, item in value.items():
+        if not isinstance(key, str) or not LATENCY_KEY.fullmatch(key):
+            continue
+        if key == 'engine':
+            if isinstance(item, str):
+                kept[key] = item[:40]
+        elif item is None or (isinstance(item, (int, float)) and not isinstance(item, bool)):
+            kept[key] = round(item, 1) if isinstance(item, float) else item
+    return kept or None
 
 
 class UsageLedger:
@@ -85,6 +108,7 @@ class UsageLedger:
         self.last_save = self.last_tick
         self.phase = 'disconnected'
         self.dirty = False
+        self.pending = False  # a deferred save (tick(defer=True)) is still due
 
     def _take_recovered(self, recovered):
         """The original reads again, but earlier sessions kept their records in the recovered file
@@ -137,7 +161,9 @@ class UsageLedger:
         if battery and (data.get('battery') is None or battery['reported_at'] >= data['battery']['reported_at']):
             data['battery'] = battery
 
-    def tick(self, phase=None):
+    def tick(self, phase=None, defer=False):
+        """`defer`: a save due because the voice was switched on or off waits for save_pending()
+        (the core plays its cue first)."""
         now = self.monotonic()
         delta = max(0, now - self.last_tick)
         self.last_tick = now
@@ -151,11 +177,19 @@ class UsageLedger:
                     if self.phase in ('starting', 'recording'):
                         target['recording'] += delta
             self.dirty = True
+        # Switching the voice on or off is kept at once; the phases within a recording are not
+        # (the recording's end is: session()).
+        switched = phase is not None and (phase in ARMED) != (self.phase in ARMED)
         if phase is not None:
             self.phase = phase
-        # Paused counters change slowly; avoid rewriting the file every 30 s.
-        interval = 30 if self.phase in ('idle', 'starting', 'recording', 'processing') else 300
-        if now - self.last_save >= interval:
+        if switched and defer:
+            self.pending = True
+        elif switched or now - self.last_save >= SAVE_EVERY:
+            self.save()
+
+    def save_pending(self):
+        """The save a deferred tick() left due, if any."""
+        if self.pending:
             self.save()
 
     def completed(self):
@@ -203,8 +237,11 @@ class UsageLedger:
             self.save()
 
     def session(self, value):
-        self.data['recent_sessions'].append({key: value[key] for key in
-            ('audio_seconds', 'speech_seconds', 'ended', 'outcome')})
+        record = {key: value.get(key) for key in ('audio_seconds', 'speech_seconds', 'ended', 'outcome')}
+        latency = _latency(value.get('latency'))
+        if latency:
+            record['latency'] = latency  # where the time went: the voice page and status.json show it
+        self.data['recent_sessions'].append(record)
         self.data['recent_sessions'] = self.data['recent_sessions'][-20:]
         self.dirty = True
         self.save()
@@ -245,17 +282,18 @@ class UsageLedger:
 
     def save(self):
         if not self.dirty:
+            self.pending = False
             return
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             temp = self.path.with_suffix('.tmp')
-            temp.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding='utf-8')
+            temp.write_text(json.dumps(self.data, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
             temp.replace(self.path)
         except OSError:
             self.failed = True
             raise
         self.last_save = self.monotonic()
-        self.dirty = False
+        self.dirty = self.pending = False
         if self.failed:
             # Writing works again: the core's "could not be saved" warning is over.
             self.failed, self.warning = False, self.notice

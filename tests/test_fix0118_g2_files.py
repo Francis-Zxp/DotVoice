@@ -303,7 +303,8 @@ class DevicesJsonTests(Case):
             (runtime / 'devices.json').write_text(content, encoding='utf-8')
             core = make_core(self.base, FakeBackend())
             try:
-                self.assertEqual((core.selected, core.mode), ('baseus', 'hold'), content)
+                # 'mode' is the PV60 voice key's: 单击切换 until the user picks one.
+                self.assertEqual((core.selected, core.preference, core.mode), ('baseus', 'auto', 'toggle'), content)
             finally:
                 core.close()
         (runtime / 'devices.json').write_text('{"device": "pv60", "mode": "toggle"}', encoding='utf-8')

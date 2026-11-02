@@ -236,7 +236,7 @@ def format_combo(keys):
 # -- profiles ----------------------------------------------------------------------
 STYLES = ('toggle', 'hold')
 CUSTOM = 'custom'
-DEFAULT_MIC = 'BaseusPresent'  # bridge.devices: the receiver's microphone (汉王 PV60: Ai Pointer)
+DEFAULT_MIC = 'BaseusPresent'  # bridge.devices: the receiver's microphone (PV60: Ai Pointer)
 _LIMITS = {'tap_ms': ('短按时长', 20, 150), 'gap_ms': ('组合键间隔', 0, 50),
            'lead_ms': ('结束前等待', 0, 1000), 'done_ms': ('结束后等待', 0, 3000)}
 # Apps without their own microphone choice record from the Windows default input device.
@@ -557,6 +557,8 @@ class HotkeyBackend(VoiceBackend):
             self.phase, self.done_at = 'done', self.clock() + self.profile.done_ms / 1000
 
     def poll(self):
+        """Only the one empty result after a stop: this engine reports no error events (a refused
+        shortcut raises from start/stop instead), so session_error() keeps the default False."""
         with self.lock:
             if self._stuck() and self.clock() >= self.next_retry:
                 self._release(list(self.held), quiet=True)

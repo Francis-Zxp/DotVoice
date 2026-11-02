@@ -3,9 +3,10 @@
 // The mark (0.10.3): an indigo tile (0.10.4; rose until 0.10.3) with a white one-stroke "d" — the bowl
 // sweeps up into the stem like a voice turning into a written letter — and its
 // dot, the 点 of 点声. The dot is the status light: white when DotVoice is not
-// running (app icon), a lit green LED when ready, red when paused/error. There
-// is no separate badge anywhere, so the taskbar, tray and shortcuts all show
-// exactly one light.
+// running (app icon), a lit green LED when ready (recording included), grey when
+// paused or unplugged, red only when it should work and does not (0.12: red no
+// longer means paused). There is no separate badge anywhere, so the taskbar, tray
+// and shortcuts all show exactly one light.
 //
 // Usage (from shell/):  node tools/make-icons.mjs [--preview-only]
 // Writes: public/logo.svg, src-tauri/icons/*.ico, ../design/brand/svg/*.svg,
@@ -29,8 +30,8 @@ export const palette = {
   shadow: '#1b1263',
   dots: {
     ready: { base: '#2fd17a', light: '#8cf2b6', deep: '#169a4f' },
-    paused: { base: '#ff4a3b', light: '#ffa093', deep: '#c42a20' },
-    idle: { base: '#8a8d99', light: '#b4b7c1', deep: '#62656f' },
+    paused: { base: '#8a8d99', light: '#b4b7c1', deep: '#62656f' },
+    error: { base: '#ff4a3b', light: '#ffa093', deep: '#c42a20' },
   },
   ring: '#17171c',
 };
@@ -89,7 +90,7 @@ export function glyph(small, state = 'brand', id = 'g', rich = false) {
 /**
  * The app mark at a given pixel size.
  * @param {number} size  pixel size (also the viewBox)
- * @param {'brand'|'ready'|'paused'|'idle'} state  'brand' = unlit white dot
+ * @param {'brand'|'ready'|'paused'|'error'} state  'brand' = unlit white dot (not running)
  * @param {{id?: string, title?: string}} [opts]
  */
 export function markSvg(size, state = 'brand', opts = {}) {
@@ -153,14 +154,13 @@ export function packIco(entries) {
 // ── Icon set ────────────────────────────────────────────────────────────
 const APP_SIZES = [16, 20, 24, 32, 40, 48, 64, 128, 256];
 const TRAY_SIZES = [16, 20, 24, 32, 40, 48, 64];
+// One tray icon and one shortcut icon per state (src-tauri/src/tray.rs, shortcut.rs).
+// Not running ('exited') is the plain mark, its dot unlit (white).
+const STATES = { ready: 'ready', paused: 'paused', error: 'error', exited: 'brand' };
 export const ICONS = [
   { file: 'icon.ico', sizes: APP_SIZES, svg: (s) => markSvg(s, 'brand') },
-  { file: 'status-online.ico', sizes: TRAY_SIZES, svg: (s) => markSvg(s, 'ready') },
-  { file: 'status-offline.ico', sizes: TRAY_SIZES, svg: (s) => markSvg(s, 'paused') },
-  { file: 'shortcut-online.ico', sizes: APP_SIZES, svg: (s) => markSvg(s, 'ready') },
-  { file: 'shortcut-offline.ico', sizes: APP_SIZES, svg: (s) => markSvg(s, 'paused') },
-  // Not running: the plain mark, its dot unlit (white).
-  { file: 'shortcut-idle.ico', sizes: APP_SIZES, svg: (s) => markSvg(s, 'brand') },
+  ...Object.entries(STATES).map(([name, dot]) => ({ file: `status-${name}.ico`, sizes: TRAY_SIZES, svg: (s) => markSvg(s, dot) })),
+  ...Object.entries(STATES).map(([name, dot]) => ({ file: `shortcut-${name}.ico`, sizes: APP_SIZES, svg: (s) => markSvg(s, dot) })),
 ];
 
 /** Render SVG strings to exact-size transparent PNGs with Edge. */

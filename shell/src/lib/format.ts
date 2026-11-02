@@ -72,8 +72,10 @@ export function timer(ms: number) {
   return `${Math.floor(s / 60)}:${pad(s % 60)}`;
 }
 
+/* One word per state everywhere: the overall phase is "正在听", a single device "正在录音"
+   (lib/devices). */
 export const phaseLabel: Record<string, string> = {
-  disconnected: '已暂停', idle: '已就绪', starting: '正在接入', recording: '正在聆听',
+  disconnected: '已暂停', idle: '已就绪', starting: '正在接入', recording: '正在听',
   processing: '识别中', error: '连接异常',
 };
 

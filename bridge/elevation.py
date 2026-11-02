@@ -10,7 +10,9 @@ foreground window's process elevated while DotVoice itself is not? The input is 
 (nothing is lost by trying); the caller tells the user once per window why nothing
 happened, and typed text that could not go in is kept (bridge.core copies it to the
 clipboard). Settings → 通用 → 兼容管理员权限窗口 runs DotVoice elevated (the shell's
-elevation.rs), after which nothing here reports anything.
+elevation.rs), after which nothing here reports anything. OpenLess is not elevated by it:
+for an administrator window the elevated DotVoice types OpenLess's result itself, and a
+non-elevated one keeps it like its own typed text (bridge.backend.elevated_target).
 
 A process that cannot be opened (another user's, a protected one) counts as unknown, which
 is treated as not elevated: no notice rather than a wrong one.
@@ -44,6 +46,8 @@ def kept_message(copied, can_elevate=True, reason='elevated'):
         return f'部分文字没能输入：系统中途拒绝了点声的模拟输入（可能是锁屏或 UAC 提示）。{where}。'
     where = ('文字已复制到剪贴板，按 Ctrl+V 粘贴' if copied
              else '剪贴板被占用，文字保留在点声主窗口的本次结果里')
+    if reason == 'moved':
+        return f'文字没有输入：开始说话时的窗口已经切走，为免输入到别的窗口。{where}。'
     if reason != 'elevated':
         return f'文字没能输入：系统拒绝了点声的模拟输入（可能是锁屏或 UAC 提示）。{where}。'
     fix = f'在 {SETTING} 开启后可直接输入' if can_elevate else '当前 Windows 账户不是管理员，无法兼容'
@@ -62,6 +66,21 @@ advapi32.GetTokenInformation.argtypes = [w.HANDLE, c.c_int, c.c_void_p, w.DWORD,
 user32.GetForegroundWindow.restype = w.HWND
 user32.GetWindowThreadProcessId.argtypes = [w.HWND, c.POINTER(w.DWORD)]
 user32.GetWindowThreadProcessId.restype = w.DWORD
+
+
+class _PROCESSENTRY32W(c.Structure):
+    _fields_ = [('dwSize', w.DWORD), ('cntUsage', w.DWORD), ('th32ProcessID', w.DWORD),
+                ('th32DefaultHeapID', c.c_size_t), ('th32ModuleID', w.DWORD), ('cntThreads', w.DWORD),
+                ('th32ParentProcessID', w.DWORD), ('pcPriClassBase', w.LONG), ('dwFlags', w.DWORD),
+                ('szExeFile', w.WCHAR * 260)]
+
+
+kernel32.CreateToolhelp32Snapshot.argtypes = [w.DWORD, w.DWORD]
+kernel32.CreateToolhelp32Snapshot.restype = w.HANDLE
+for _name in ('Process32FirstW', 'Process32NextW'):
+    getattr(kernel32, _name).argtypes = [w.HANDLE, c.POINTER(_PROCESSENTRY32W)]
+    getattr(kernel32, _name).restype = w.BOOL
+INVALID_HANDLE_VALUE = c.c_void_p(-1).value
 
 
 class ElevatedTarget(OSError):
@@ -103,6 +122,20 @@ def process_elevated(pid):
         kernel32.CloseHandle(handle)
 
 
+_copy_status = None
+
+
+def set_copy_status(status):
+    """A startup snapshot from the shell, which owns task, hash and ACL verification."""
+    global _copy_status
+    if not isinstance(status, dict):
+        _copy_status = None
+        return
+    keys = ('task', 'protection', 'pin', 'protected_version', 'source_version',
+            'source_verified', 'refresh_available', 'refresh_declined')
+    _copy_status = {key: status[key] for key in keys if key in status}
+
+
 def own_status():
     """This process: {'elevated', 'can_elevate'}. can_elevate = an administrator account
     behind UAC (a split token) or already elevated; a standard user cannot."""
@@ -110,7 +143,10 @@ def own_status():
     if values is None:
         return {'elevated': False, 'can_elevate': False}
     elevated, kind = values
-    return {'elevated': elevated, 'can_elevate': elevated or kind == ELEVATION_LIMITED}
+    result = {'elevated': elevated, 'can_elevate': elevated or kind == ELEVATION_LIMITED}
+    if _copy_status is not None:
+        result['administrator_copy'] = dict(_copy_status)
+    return result
 
 
 def foreground_window():
@@ -121,6 +157,25 @@ def foreground_window():
     pid = w.DWORD()
     user32.GetWindowThreadProcessId(hwnd, c.byref(pid))
     return int(hwnd), pid.value
+
+
+def process_ids(name):
+    """Pids of the running processes whose executable is `name` (e.g. 'openless.exe', any
+    case); [] when there is none or the snapshot fails. Read-only (Toolhelp snapshot)."""
+    snapshot = kernel32.CreateToolhelp32Snapshot(0x2, 0)   # TH32CS_SNAPPROCESS
+    if not snapshot or snapshot == INVALID_HANDLE_VALUE:
+        return []
+    wanted, pids = name.casefold(), []
+    try:
+        entry = _PROCESSENTRY32W(dwSize=c.sizeof(_PROCESSENTRY32W))
+        more = kernel32.Process32FirstW(snapshot, c.byref(entry))
+        while more:
+            if entry.szExeFile.casefold() == wanted:
+                pids.append(int(entry.th32ProcessID))
+            more = kernel32.Process32NextW(snapshot, c.byref(entry))
+    finally:
+        kernel32.CloseHandle(snapshot)
+    return pids
 
 
 def process_name(pid):

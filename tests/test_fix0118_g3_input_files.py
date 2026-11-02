@@ -423,14 +423,14 @@ class InstancesFileTests(unittest.TestCase):
                 registry = self.registry(path)
                 self.assertIn('已损坏', registry.warning)
                 registry.update_present(found(A_HID))
-                self.assertEqual(registry.label(A_ID), '倍思 #1')
+                self.assertEqual(registry.label(A_ID), 'BS-OH085')
                 self.assertEqual(path.read_text(encoding='utf-8'), json.dumps(saved), 'the original file is kept')
 
     def test_a_number_too_large_for_a_receiver_skips_only_that_one(self):
         self.path.write_text('{"instances": [{"id": "x", "model": "baseus", "seq": Infinity}]}', encoding='utf-8')
         registry = self.registry()
         registry.update_present(found(A_HID))
-        self.assertEqual(registry.label(A_ID), '倍思 #1')
+        self.assertEqual(registry.label(A_ID), 'BS-OH085')
 
     def test_names_saved_while_the_file_was_busy_are_merged_at_the_next_start(self):
         self.named()  # A = MY-PEN (#1), B = #2
@@ -442,8 +442,8 @@ class InstancesFileTests(unittest.TestCase):
         again = self.registry()
         self.assertIn('已并入', again.warning)
         self.assertEqual(again.label(A_ID), 'RENAMED')
-        self.assertEqual(again.label(B_ID), '倍思 #2', 'a receiver not seen then keeps its number')
-        self.assertEqual(again.label(C_ID), '倍思 #3', 'one seen only then gets the next free number')
+        self.assertEqual(again.label(B_ID), 'BS-OH085 #2', 'a receiver not seen then keeps its number')
+        self.assertEqual(again.label(C_ID), 'BS-OH085 #3', 'one seen only then gets the next free number')
         saved = {item['id']: item for item in json.loads(self.path.read_text(encoding='utf-8'))['instances']}
         self.assertEqual((saved[A_ID]['label'], saved[C_ID]['seq'], saved[C_ID]['battery']['percent']),
                          ('RENAMED', 3, 40))

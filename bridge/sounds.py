@@ -51,6 +51,12 @@ SOUNDS = {
     'disarmed': [note('B5', 0, .45, BELL, .4), note('E5', .08, .55, BELL, .38), note('B4', .16, .7, BELL, .36)],
     'battery_low': [note('G#4', 0, .55, PAD, .6, .01), note('E4', .16, .7, PAD, .55, .01)],
     'tool': [note('C#6', 0, .22, MARIMBA, .5)],
+    # A refused press ("not now"): two short taps at one pitch, told apart from error (low,
+    # rising) by rhythm. Each tap is shorter than 120 ms, below the whisper detector's syllable
+    # length, should it ever reach a pen microphone. Never played while anyone records (core).
+    'busy': [note('E5', 0, .11, MARIMBA, .32), note('E5', .14, .11, MARIMBA, .26)],
+    # A pen reported its microphone off (the Baseus latch after a refused press): one soft tick.
+    'latch_off': [note('B5', 0, .1, MARIMBA, .28)],
 }
 
 
@@ -148,6 +154,26 @@ def _winsound_player(path):
     winsound.PlaySound(str(path), winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
 
 
+def on_battery():
+    """Whether this PC runs on its battery now (GetSystemPowerStatus: AC line offline). Any
+    failure, an unknown line status or a desktop without a battery reads as mains power."""
+    try:
+        import ctypes as c
+        import ctypes.wintypes as w
+
+        class SYSTEM_POWER_STATUS(c.Structure):
+            _fields_ = [('ACLineStatus', w.BYTE), ('BatteryFlag', w.BYTE), ('BatteryLifePercent', w.BYTE),
+                        ('SystemStatusFlag', w.BYTE), ('BatteryLifeTime', w.DWORD),
+                        ('BatteryFullLifeTime', w.DWORD)]
+
+        status = SYSTEM_POWER_STATUS()
+        if not c.WinDLL('kernel32').GetSystemPowerStatus(c.byref(status)):
+            return False
+        return (status.ACLineStatus & 0xFF) == 0 and (status.BatteryFlag & 0xFF) != 128
+    except Exception:
+        return False
+
+
 class KeepAwake:
     """An inaudible looping stream (±1 LSB dither) that keeps the output device
     awake. Bluetooth speakers and HDMI audio sleep after a few seconds of silence
@@ -164,10 +190,16 @@ class KeepAwake:
         # Switched on (settings): refresh() retries an open that failed (no output device
         # yet at boot, a Bluetooth speaker still connecting, the audio service restarting).
         self.wanted = False
+        self.started_at = float('-inf')  # monotonic: when the running stream was opened
 
     @property
     def running(self):
         return self.handle is not None
+
+    def awake(self, settle=1.0):
+        """The output device has been kept awake for `settle` seconds: a stream opened just now
+        (re-enabled by a pen press) has not woken a sleeping device yet, so cues keep their lead-in."""
+        return self.handle is not None and time.monotonic() - self.started_at >= settle
 
     def start(self):
         with self.lock:
@@ -219,6 +251,7 @@ class KeepAwake:
             winmm.waveOutClose(handle)
             return False
         self.handle, self.header = handle, header
+        self.started_at = time.monotonic()
         return True
 
     def stop(self):
@@ -242,8 +275,10 @@ class KeepAwake:
         open that failed, which would otherwise leave cues without the device kept awake."""
         with self.lock:
             if self.wanted:
+                running, since = self.handle is not None, self.started_at
                 self._close()
-                self._start()
+                if self._start() and running:
+                    self.started_at = since  # reopened at once: the device never fell asleep
 
 
 class Sounds:
@@ -255,6 +290,7 @@ class Sounds:
         self.awake = lambda: False  # callable: the output device is kept awake (no lead-in)
         self.play_lock = threading.Lock()  # one PlaySound call at a time, from any thread
         self.last = {}
+        self.last_played = float('-inf')  # monotonic: the last cue actually played
         self.history = []  # recent (time, cue, outcome) for diagnosing silent cues
         self.history_dirty = False
 
@@ -310,7 +346,8 @@ class Sounds:
                         return
         threading.Thread(target=work, name='sound-cache', daemon=True).start()
 
-    def play(self, name, force=False):
+    def play(self, name, force=False, volume=None):
+        """`volume` ('low' / 'medium' / 'high') overrides the user's volume for this cue only."""
         if name not in SOUNDS:
             return False
         settings = self.settings()
@@ -320,11 +357,14 @@ class Sounds:
         if time.monotonic() - self.last.get(name, -1) < .08:
             self._note(name, 'repeat-skipped')
             return False
+        if volume not in VOLUMES:
+            volume = settings.get('volume', 'medium')
         try:
-            path = self._path(name, settings.get('volume', 'medium'))
+            path = self._path(name, volume)
             with self.play_lock:
                 self.player(path)
             self._note(name, 'played')
+            self.last_played = time.monotonic()  # the keep-awake stream stays while a cue plays
             return True
         except (OSError, RuntimeError, ImportError) as error:
             self._note(name, 'error: %s' % error)

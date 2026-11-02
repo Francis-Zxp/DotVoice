@@ -88,6 +88,20 @@ class BufferOrderTests(unittest.TestCase):
         self.assertEqual(got, [chunk(n) for n in range(9)], 'newest 50 ms must not jump ahead')
         self.assertEqual(driver.queued_indexes(), [1, 2, 3, 4, 5, 6, 7, 0], 'requeued in rotation')
 
+    def test_a_timed_capture_says_when_each_buffer_of_a_burst_began(self):
+        # Three buffers waiting after a stall: the newest has just filled, the others one buffer
+        # length before it - not all "just now" (the cutoff would drop a late tail).
+        driver, got, errors = FakeWinMM(), [], []
+        capture = audio.AudioCapture(lambda pcm, began: got.append(began), errors.append, settle=0, timed=True)
+        capture.stopped = Steps([lambda: driver.complete([b'\0' * 1600 for _ in range(3)])])
+        with patch('bridge.audio.win', driver), patch('bridge.audio.find_device', return_value=(0, 'Baseus')), \
+                patch('bridge.audio.time.monotonic', return_value=100.0):
+            capture._run()
+        self.assertEqual(errors, [])
+        for value, want in zip(got, (99.85, 99.90, 99.95)):
+            self.assertAlmostEqual(value, want, places=6)
+        self.assertAlmostEqual(audio.began_at(10.25, 3, 0, 1600), 10.10, places=6)
+
     def test_a_full_lap_of_finished_buffers_is_read_once_in_order(self):
         got, driver = self.run_capture(5, 8, 2)
         self.assertEqual(got, [chunk(n) for n in range(15)])

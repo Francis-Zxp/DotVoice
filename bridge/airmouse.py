@@ -42,7 +42,10 @@ WHEEL_STEP = 3
 WHEEL_DELAY = .5        # like a keyboard's repeat delay: a normal press (~0.3 s) never repeats
 WHEEL_REPEAT = .1
 ZOOM_REPEAT = .4
-WHEEL_HOLD_MAX = 3.0    # a lost release report (00) stops the repeat after this long
+# A held key scrolls until its 00, any other code or ⑤'s release (73), so a lost 00 ends when ⑤
+# is let go. This backstop is for both lost; it was 3 s, which cut off a normal 4-5 s hold on the
+# real pen (2026-11-01).
+WHEEL_HOLD_MAX = 30.0
 # ⑤'s hold counts this long after its press (72) at most: reading a page with ⑤ held and
 # scrolling now and then is normal; a lost 73 is not. The wheel keys themselves never renew
 # it - with a lost 73 they would keep scrolling instead of changing the volume for good.

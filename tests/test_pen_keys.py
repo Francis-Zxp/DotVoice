@@ -24,7 +24,7 @@ from unittest.mock import patch
 
 from bridge import airmouse
 from bridge.airmouse import (MODIFIERS, VK_F5, VK_LWIN, VK_MASK, VK_PRIOR, VK_RETURN, WHEEL_DELAY, WHEEL_HOLD_MAX,
-                             WHEEL_REPEAT, WHEEL_STEP, WM_KEYDOWN, WM_KEYUP, ZOOM_REPEAT)
+                             WHEEL_POINTER_MAX, WHEEL_REPEAT, WHEEL_STEP, WM_KEYDOWN, WM_KEYUP, ZOOM_REPEAT)
 from bridge.keymap import Keymap
 from bridge.prefs import Preferences
 
@@ -289,12 +289,27 @@ class VendorWheelTests(PenMouseCase):
         mouse.tap()
         self.assertFalse(mouse.holding)
 
-    def test_a_lost_volume_key_release_stops_within_a_few_seconds(self):
-        self.assertLessEqual(WHEEL_HOLD_MAX, 3.0)
+    def test_a_volume_key_held_for_seconds_keeps_scrolling_until_key5_is_let_go(self):
+        # Real pen 2026-11-01: ⑤ + volume held 4-5 s stopped scrolling after 3 s (the old backstop).
         mouse = self.make()
         mouse.press()
         mouse.wheel_press('wheel_down')
-        self.clock.now += WHEEL_HOLD_MAX + .1  # its 00 never came
+        self.clock.now += WHEEL_DELAY
+        self.timers.fire()
+        for _ in range(100):  # 10 s more, still held
+            self.clock.now += WHEEL_REPEAT
+            self.timers.fire()
+        self.assertEqual(len(self.sent), WHEEL_STEP + 101)
+        self.assertEqual([t.delay for t in self.timers.pending], [WHEEL_REPEAT])
+        mouse.release()  # ⑤'s 73 ends it, also when the volume key's 00 was lost
+        self.assertEqual(self.timers.pending, [])
+
+    def test_a_volume_key_whose_release_reports_were_all_lost_stops_at_the_backstop(self):
+        self.assertLessEqual(WHEEL_HOLD_MAX, WHEEL_POINTER_MAX)
+        mouse = self.make()
+        mouse.press()
+        mouse.wheel_press('wheel_down')
+        self.clock.now += WHEEL_HOLD_MAX + .1  # neither its 00 nor ⑤'s 73 came
         self.timers.fire()
         self.assertEqual(self.timers.pending, [])
 

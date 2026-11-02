@@ -92,7 +92,7 @@ class ReleaseRetryTests(unittest.TestCase):
     def test_pressing_enable_releases_a_stuck_capture_and_rearms(self):
         control = self.controller()
         first = self.opened[0]
-        first.error('倍思麦克风停止返回数据，请重连接收器')  # the receiver was pulled mid-use
+        first.error('BS-OH085 麦克风停止返回数据，请重连接收器')  # the receiver was pulled mid-use
         wait_for(lambda: control.phase == 'error')
         self.assertIs(control.capture, first, 'never released before its thread confirmed')
         control.command('arm')
@@ -103,7 +103,7 @@ class ReleaseRetryTests(unittest.TestCase):
 
     def test_the_automatic_rearm_also_retries_the_release(self):
         control = self.controller()
-        self.opened[0].error('倍思麦克风停止返回数据，请重连接收器')
+        self.opened[0].error('BS-OH085 麦克风停止返回数据，请重连接收器')
         wait_for(lambda: control.phase == 'error')
         self.assertTrue(control.want_armed)
         control.last_retry = time.monotonic() - 10  # the 5 s re-arm is due
@@ -174,6 +174,13 @@ class SlowRouteCapture:
 
 
 class QuickNoteStopTests(Case):
+    def core(self, backend=None, **kwargs):
+        # 0.12: with the capsule on (the default) a lost start is its "BS-OH085 笔麦已关闭" chip; without
+        # it the main window keeps the controller's own words, which these tests check.
+        core = super().core(backend, **kwargs)
+        core.prefs_set({'overlay': {'enabled': False}})
+        return core
+
     def test_7b_while_the_7a_is_still_opening_the_microphone_ends_the_note(self):
         core = self.core(capture=SlowRouteCapture)
         control = core.controller
@@ -282,7 +289,7 @@ class RestoreArmedTests(Case):
         control = core.controller
         core.action('arm')
         wait_for(lambda: control.phase == 'idle')
-        opened[-1].error('倍思麦克风停止返回数据，请重连接收器')  # receiver pulled
+        opened[-1].error('BS-OH085 麦克风停止返回数据，请重连接收器')  # receiver pulled
         wait_for(lambda: control.phase == 'error')
         self.assertTrue(self.saved_prefs().get('voice', 'armed'))
         control.last_retry = time.monotonic() - 10

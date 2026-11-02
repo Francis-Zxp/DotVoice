@@ -12,47 +12,28 @@ from bridge.devices import get_profile
 try:
     from .test_bridge import FakeBackend, FakeCapture, event, wait_for
     from .core_fakes import make_core
+    from .test_pv60_standby import FakeClock, FakeSession
 except ImportError:
     from test_bridge import FakeBackend, FakeCapture, event, wait_for
     from core_fakes import make_core
-
-
-class FakeSession:
-    instances = []
-
-    def __init__(self, on_button, on_error):
-        self.on_button, self.on_error = on_button, on_error
-        self.started = self.closed = False
-        self.refreshes = 0
-        self.close_error = False
-        self.instances.append(self)
-
-    def start(self):
-        self.started = True
-
-    def refresh(self):
-        self.refreshes += 1
-
-    def close(self):
-        if self.close_error:
-            raise RuntimeError('Fake HID worker did not exit')
-        self.closed = True
-
+    from test_pv60_standby import FakeClock, FakeSession
 
 class DeviceTests(unittest.TestCase):
     def setUp(self):
         FakeSession.instances = []
+        FakeSession.auto_ready = True
         self.session_patch = patch('bridge.pv60.PV60Session', FakeSession)
         self.session_patch.start()
         self.addCleanup(self.session_patch.stop)
         self.backend = FakeBackend()
-        self.control = Controller(lambda *_: None, self.backend, FakeCapture)
+        self.notified = []
+        self.control = Controller(lambda *value: self.notified.append(value), self.backend, FakeCapture)
         self.addCleanup(self.control.close)
 
-    def arm(self, device='pv60', mode='hold'):
+    def arm(self, device='pv60', mode='toggle'):
         self.control.select_device(device, mode)
         self.control.command('arm')
-        wait_for(lambda: self.control.phase == 'idle')
+        wait_for(lambda: self.control.phase == 'idle' and (device != 'pv60' or self.control.pv60_ready))
 
     def complete(self):
         self.backend.incoming.put({'type': 'result', 'text': 'test'})
@@ -73,7 +54,7 @@ class DeviceTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.control.select_device('baseus')
         self.backend.gate = threading.Event()
-        FakeSession.instances[-1].on_button(True)
+        FakeSession.instances[-1].press(True)
         wait_for(lambda: self.control.phase == 'starting')
         with self.assertRaises(RuntimeError):
             self.control.select_device('baseus')
@@ -81,7 +62,8 @@ class DeviceTests(unittest.TestCase):
         wait_for(lambda: self.control.phase == 'recording')
         with self.assertRaises(RuntimeError):
             self.control.select_device('baseus')
-        FakeSession.instances[-1].on_button(False)
+        FakeSession.instances[-1].press(True)  # 单击切换 (0.12: the only PV60 mode): the next press ends it
+        FakeSession.instances[-1].press(False)
         wait_for(lambda: self.control.phase == 'processing')
         with self.assertRaises(RuntimeError):
             self.control.select_device('baseus')
@@ -92,33 +74,43 @@ class DeviceTests(unittest.TestCase):
         self.control.select_device('baseus')
         self.assertEqual(self.control.device, 'baseus')
 
-    def test_pv60_hold_maps_press_release_and_ignores_baseus(self):
-        self.arm()
+    def test_a_saved_pv60_hold_works_as_toggle_and_a_baseus_press_is_refused(self):
+        # 0.12: 按住说话 is retired on the PV60 (its key's down and up arrive together): an older
+        # 'hold' choice toggles, and the refused Baseus press is a 'refused' event, not BUSY_NOTICE.
+        self.arm(mode='hold')
         session = FakeSession.instances[-1]
-        self.control.on_hid(event(0x76))
-        self.assertNotIn('start', self.backend.calls)
-        session.on_button(True)
+        verdict, recording = session.press(True)
+        self.assertEqual(verdict, 'start')
         wait_for(lambda: self.control.phase == 'recording')
+        session.press(False)  # the release that arrives with the press ends nothing
+        self.control.on_hid(event(0x76))  # the Baseus pen stands by too, but this one records
+        wait_for(lambda: any(kind == 'refused' for kind, _ in self.notified))
+        refused = [value for kind, value in self.notified if kind == 'refused'][-1]
+        self.assertEqual((refused['reason'], refused['owner']['model']), ('other_pen', 'pv60'))
         self.control._audio(b'\x01\x00' * 800)
-        session.on_button(False)
+        self.assertEqual(self.control.phase, 'recording')
+        session.press(True)
+        session.press(False)
         wait_for(lambda: self.control.phase == 'processing')
-        session.on_button(True)  # Busy input must not start after this result.
-        session.on_button(False)
+        session.press(True)  # Busy input must not start after this result.
+        session.press(False)
         self.complete()
-        self.assertEqual(session.refreshes, 1)
+        self.assertEqual([w for w in session.writes if w[0] == 'on'], [('on', recording, 'key')],
+                         'switched on once, by the HID thread at the press')
+        self.assertEqual(session.offs(recording), [('off', recording, 'cutoff')])
         self.assertEqual(self.backend.calls.count('start'), 1)
         self.assertEqual(self.backend.calls.count('stop'), 1)
 
     def test_pv60_toggle_ignores_release_and_stops_on_next_press(self):
         self.arm(mode='toggle')
         session = FakeSession.instances[-1]
-        session.on_button(True)
+        session.press(True)
         wait_for(lambda: self.control.phase == 'recording')
-        session.on_button(False)
+        session.press(False)
         self.assertEqual(self.control.phase, 'recording')
         self.assertNotIn('stop', self.backend.calls)
-        session.on_button(True)
-        session.on_button(False)
+        session.press(True)
+        session.press(False)
         wait_for(lambda: self.control.phase == 'processing')
         self.assertEqual(self.backend.calls.count('start'), 1)
         self.assertEqual(self.backend.calls.count('stop'), 1)
@@ -152,9 +144,11 @@ class DeviceTests(unittest.TestCase):
             self.assertEqual(result['selected'], desktop.selected)
 
     def test_hid_close_failure_still_cancels_backend_and_prevents_second_session(self):
+        clock = FakeClock()
+        self.control.clock = clock
         self.arm()
         session = FakeSession.instances[-1]
-        session.on_button(True)
+        session.press(True)
         wait_for(lambda: self.control.phase == 'recording')
         session.close_error = True
         try:
@@ -163,16 +157,16 @@ class DeviceTests(unittest.TestCase):
             self.assertIn('cancel', self.backend.calls)
             self.assertIn('close', self.backend.calls)
             self.control.command('arm')
-            wait_for(lambda: self.control.commands.empty())
-            time.sleep(0.05)  # Fake start/close are synchronous, with no I/O waits.
+            wait_for(lambda: self.control.phase == 'idle')
+            time.sleep(0.3)  # the standby tries to let the stuck session go, and cannot
             self.assertEqual(len(FakeSession.instances), 1,
                              'A second HID session replaced a worker that failed to close')
             self.assertIs(self.control.hardware, session)
+            self.assertFalse(self.control.pv60_ready)
             session.close_error = False
-            self.control.command('arm')
-            wait_for(lambda: self.control.phase == 'idle')
+            clock.advance(6)
+            wait_for(lambda: len(FakeSession.instances) == 2 and self.control.pv60_ready)
             self.assertTrue(session.closed)
-            self.assertEqual(len(FakeSession.instances), 2)
             self.assertEqual(self.backend.calls.count('start'), 1,
                              'Recovery replayed the interrupted recording')
         finally:

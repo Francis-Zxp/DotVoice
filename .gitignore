@@ -1,4 +1,5 @@
 .venv/
+.pnpm-store/
 __pycache__/
 build/
 dist/

@@ -17,7 +17,6 @@ import wave
 from bridge import airmouse, rawinput
 from bridge.airmouse import MODIFIERS, VK_MASK, WM_KEYDOWN, WM_KEYUP
 from bridge.backend import BackendBusy
-from bridge.controller import OTHER_DEVICE_NOTICE
 from bridge.prefs import Preferences
 from bridge.sounds import LEAD, RATE, Sounds, render
 from bridge.upstream import UpstreamWatch
@@ -498,12 +497,15 @@ class CoexistSessionTests(unittest.TestCase):
         backend = BusyBackend()
         core = self.make(backend)
         core.on_hid(event(0x76))  # ⑥ while Tidepool is talking
-        wait_for(lambda: ('notice', OTHER_DEVICE_NOTICE) in self.events)
+        # 0.12: a refused press like any other, on the capsule - and silent: someone else is in an
+        # OpenLess session, maybe talking (no 'busy' taps, nor the 'error' cue).
+        wait_for(lambda: any(k == 'refusal' and v['reason'] == 'engine_busy' for k, v in self.events))
         wait_for(lambda: core.controller.phase == 'idle')
         phases = [v['phase'] for k, v in self.events if k == 'state']
         self.assertNotIn('error', phases)
         self.assertNotIn('close', backend.calls, 'the connection stays up')
-        self.assertIn('error', self.sounds)
+        self.assertNotIn('busy', self.sounds)
+        self.assertNotIn('error', self.sounds)
         core.on_hid(event(0x77))
         core.on_hid(event(0))
         backend.busy = False

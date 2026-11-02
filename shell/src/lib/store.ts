@@ -3,7 +3,7 @@ import { call, onCore, shell } from './bridge';
 import { keptToast } from './elevation';
 import { asSource, nextLive } from './liveText';
 import type {
-  AppUpdate, Bindings, CoreState, Device, DeviceId, EngineInfo, LearnProgress, LiveSource, Mode, ModeEvent, Note, PenInstance, Prefs,
+  AppUpdate, Bindings, CoreState, Device, DeviceId, DevicePreference, EngineInfo, LearnProgress, LiveSource, Mode, ModeEvent, Note, PenInstance, Prefs,
   ProbeEvent, Reminder, Result, SecretStatus, Snapshot, Tidepool, Tool, Usage, WizardResult,
 } from './types';
 
@@ -36,9 +36,14 @@ interface Store {
   ready: boolean;
   version: string;
   coreDown: string | null;
+  /** The core exited and the shell is restarting it by itself (core_exit restarting). */
+  coreRestarting: boolean;
   state: CoreState;
   /** When state.phase last changed (ms): the voice page's timers survive page switches. */
   phaseAt: number;
+  /** When the recording's microphone went live (ms; a PV60 warms up first), null otherwise:
+      the recording timer starts here. */
+  micAt: number | null;
   mode: Mode;
   pendingMode: Mode | null;
   tool: Tool;
@@ -47,6 +52,8 @@ interface Store {
   devices: Device[];
   instances: PenInstance[];
   selected: DeviceId;
+  /** 'auto' (the default): whichever pen is pressed records; both pens stand by either way. */
+  preference: DevicePreference;
   deviceMode: 'hold' | 'toggle';
   usage: Usage | null;
   tidepool: Tidepool;
@@ -76,8 +83,8 @@ interface Store {
   lastKey: { action: string; at: number } | null;
   /** The setup wizard's latest test recording. */
   wizardResult: WizardResult | null;
-  /** The wizard's microphone check: could the meter open the microphone? */
-  meter: { ok: boolean; message: string } | null;
+  /** The wizard's microphone check: could the meter open the microphone, and whose? */
+  meter: { ok: boolean; message: string; source?: DeviceId } | null;
   wizardOpen: boolean;
   openWizard: () => void;
   closeWizard: () => void;
@@ -98,12 +105,42 @@ function phaseAt(s: Pick<Store, 'state' | 'phaseAt'>, next: CoreState) {
   return next.phase === s.state.phase ? s.phaseAt : Date.now();
 }
 
+/** A recording's microphone is live from its first state without mic 'warming' / 'slow'
+    (a Baseus recording at once); a repeat (whisper boosting, the tail) keeps the time. */
+export function micAt(s: Pick<Store, 'state' | 'micAt'>, next: CoreState) {
+  if (next.phase !== 'recording' || next.mic === 'warming' || next.mic === 'slow') return null;
+  return s.state.phase === 'recording' && s.micAt != null ? s.micAt : Date.now();
+}
+
+/** What a 'core_exit' says: the shell's message (the core's own reason when it gave one), else
+    whether the shell restarts it by itself. */
+export function coreExitText(data: { message?: unknown; restarting?: unknown } | null | undefined): string {
+  if (typeof data?.message === 'string' && data.message.trim()) return data.message.trim();
+  return data?.restarting ? '点声核心意外退出，正在自动重启…' : '点声核心已退出';
+}
+
+/* A page that loaded after the core went down missed the event that said so: the shell still
+   knows why (core_status), and the banner offers 重新启动核心. */
+async function replayDown(): Promise<void> {
+  const revision = stateRevision;
+  let status: Awaited<ReturnType<typeof shell.status>>;
+  try { status = await shell.status?.(); } catch { return; }
+  if (revision !== stateRevision) return;
+  const down = status && !status.running ? status.down : null;
+  if (!down?.message || useStore.getState().coreDown) return;
+  const restarting = !!down.restarting;
+  useStore.setState((s) => ({ coreDown: down.message, coreRestarting: restarting, state: { phase: 'error', message: down.message },
+    phaseAt: phaseAt(s, { phase: 'error', message: down.message }), micAt: null }));
+}
+
 export const useStore = create<Store>((set, get) => ({
   ready: false,
   version: '',
   coreDown: null,
+  coreRestarting: false,
   state: { phase: 'disconnected', message: '' },
   phaseAt: Date.now(),
+  micAt: null,
   mode: 'input',
   pendingMode: null,
   tool: 'mouse',
@@ -112,6 +149,7 @@ export const useStore = create<Store>((set, get) => ({
   devices: [],
   instances: [],
   selected: 'baseus',
+  preference: 'auto',
   deviceMode: 'hold',
   usage: null,
   tidepool: {},
@@ -160,11 +198,13 @@ export const useStore = create<Store>((set, get) => ({
     set((s) => ({ notices: s.notices.filter((n) => n.id !== id) }));
   },
   async refreshNotes() {
+    // Two refreshes can overlap (the page opening, a note just saved): only the newest answer counts.
+    const turn = ++notesTurn;
     try {
       const data = await call<{ items: Note[]; tags: string[]; warning: string }>('notes');
-      set({ notes: data.items, tags: data.tags ?? [], notesWarning: data.warning });
+      if (turn === notesTurn) set({ notes: data.items, tags: data.tags ?? [], notesWarning: data.warning });
     } catch (error) {
-      get().notify((error as Error)?.message || '笔记列表未能刷新，请重试。', 'error');
+      if (turn === notesTurn) get().notify((error as Error)?.message || '笔记列表未能刷新，请重试。', 'error');
     }
   },
   async renameInstance(id, label) {
@@ -181,9 +221,11 @@ export const useStore = create<Store>((set, get) => ({
     set({
       ready: true,
       coreDown: null,
+      coreRestarting: false,
       version: s.version,
       state: s.state,
       phaseAt: phaseAt(get(), s.state),
+      micAt: micAt(get(), s.state),
       mode: s.destination,
       pendingMode: s.pending_mode,
       tool: s.tool ?? 'mouse',
@@ -192,6 +234,8 @@ export const useStore = create<Store>((set, get) => ({
       devices: s.devices,
       instances: s.instances ?? [],
       selected: s.selected,
+      // An older core has no preference: its selection was the one model that recorded.
+      preference: s.preference ?? s.selected,
       deviceMode: s.mode,
       usage: s.usage,
       tidepool: s.tidepool,
@@ -210,18 +254,22 @@ export const useStore = create<Store>((set, get) => ({
 
 /* Events that arrived while connectCore's snapshot was in flight. */
 let inFlight: Set<string> | null = null;
+let stateRevision = 0;
 
 function handle(event: string, data: any) {
   inFlight?.add(event);
+  if (['ready', 'state', 'core_exit', 'fatal'].includes(event)) stateRevision++;
   const store = useStore.getState();
   switch (event) {
     case 'ready':
       store.apply(data);
+      void store.refreshNotes();
       break;
     case 'state':
       useStore.setState((s) => ({
         state: data,
         phaseAt: phaseAt(s, data),
+        micAt: micAt(s, data),
         // A new recording starts with an empty live transcript.
         liveText: data.phase === 'starting' ? '' : s.liveText,
         liveSource: data.phase === 'starting' ? null : s.liveSource,
@@ -296,7 +344,10 @@ function handle(event: string, data: any) {
       useStore.setState({ usage: data });
       break;
     case 'devices':
-      useStore.setState({ devices: data.devices, selected: data.selected ?? store.selected });
+      // The core sends its recording mode too (the PV60 defaults to 单击切换).
+      useStore.setState({ devices: data.devices, selected: data.selected ?? store.selected,
+        preference: data.preference ?? store.preference,
+        deviceMode: data.mode === 'hold' || data.mode === 'toggle' ? data.mode : store.deviceMode });
       break;
     case 'instances':
       useStore.setState({ instances: Array.isArray(data) ? data : data?.instances ?? [] });
@@ -318,31 +369,47 @@ function handle(event: string, data: any) {
       break;
     case 'battery_alert':
       // With several receivers the core names the pen.
-      store.notify(`${data.label ? `${data.label} ` : '倍思'}电量 ${data.percent}%，建议充电`, 'error');
+      store.notify(`${data.label ? `${data.label} ` : 'BS-OH085 '}电量 ${data.percent}%，建议充电`, 'error');
       break;
     case 'core_exit': {
       // Like the tray and the capsule: the last phase is no longer true. The next ready restores it.
-      const text = data?.restarting ? '点声核心意外退出，正在自动重启…' : '点声核心已退出';
-      useStore.setState((s) => ({ coreDown: text, state: { phase: 'error', message: text }, phaseAt: phaseAt(s, { phase: 'error', message: text }), liveFinal: false }));
+      // The shell says why when the core gave a reason (its 'fatal' before it exited).
+      const text = coreExitText(data);
+      useStore.setState((s) => ({ coreDown: text, coreRestarting: !!data?.restarting, state: { phase: 'error', message: text },
+        phaseAt: phaseAt(s, { phase: 'error', message: text }), micAt: null, liveFinal: false }));
       break;
     }
     case 'fatal':
-      useStore.setState((s) => ({ coreDown: String(data), state: { phase: 'error', message: String(data) }, phaseAt: phaseAt(s, { phase: 'error', message: '' }) }));
+      useStore.setState((s) => ({ coreDown: String(data), coreRestarting: false, state: { phase: 'error', message: String(data) },
+        phaseAt: phaseAt(s, { phase: 'error', message: '' }), micAt: null }));
       break;
   }
 }
 
+let notesTurn = 0;
 let started = false;
 export async function connectCore() {
   if (started) return;
   started = true;
-  onCore(handle);
+  const listening = onCore(handle).ready;
+  await loadSnapshot(listening);
+}
+
+async function loadSnapshot(listening: Promise<void>, tries = 0) {
   const seen = (inFlight = new Set<string>());
   let snapshot: Snapshot | null = null;
+  let failed = false;
   try {
+    // Ask only once the listener is registered: an event sent before that would be lost.
+    await listening;
     snapshot = await call<Snapshot>('snapshot');
+    stateRevision++;
   } catch {
-    snapshot = (await shell.ready()) ?? null;
+    failed = true;
+    if (!stateRevision && !useStore.getState().ready && tries === 0) {
+      const cached = await shell.ready().catch(() => null);
+      if (!stateRevision && !useStore.getState().ready) snapshot = cached ?? null;
+    }
   } finally {
     inFlight = null;
   }
@@ -351,23 +418,34 @@ export async function connectCore() {
     now.apply(snapshot);
     // Events can overtake the snapshot reply: keep what they wrote (as the capsule does).
     useStore.setState({
-      ...(seen.has('state') ? { state: now.state, phaseAt: now.phaseAt, result: now.result, liveText: now.liveText, liveSource: now.liveSource } : {}),
+      ...(seen.has('state') ? { state: now.state, phaseAt: now.phaseAt, micAt: now.micAt, result: now.result, liveText: now.liveText, liveSource: now.liveSource } : {}),
       ...(seen.has('result') ? { result: now.result } : {}),
       ...(seen.has('partial') ? { liveText: now.liveText, liveSource: now.liveSource } : {}),
       ...(seen.has('mode') ? { mode: now.mode, pendingMode: now.pendingMode, tool: now.tool } : {}),
       ...(seen.has('tool') ? { tool: now.tool } : {}),
       ...(seen.has('prefs') ? { prefs: now.prefs } : {}),
-      ...(seen.has('devices') ? { devices: now.devices, selected: now.selected } : {}),
+      ...(seen.has('devices') ? { devices: now.devices, selected: now.selected, preference: now.preference } : {}),
       ...(seen.has('instances') ? { instances: now.instances } : {}),
       ...(seen.has('tidepool') ? { tidepool: now.tidepool } : {}),
       ...(seen.has('usage') ? { usage: now.usage } : {}),
       ...(seen.has('reminder') ? { reminder: now.reminder } : {}),
       ...(seen.has('app_update') ? { appUpdate: now.appUpdate } : {}),
       ...(seen.has('engine') ? { engine: now.engine } : {}),
-      ...(seen.has('core_exit') || seen.has('fatal') ? { coreDown: now.coreDown, state: now.state, phaseAt: now.phaseAt } : {}),
+      ...(seen.has('core_exit') || seen.has('fatal') ? { coreDown: now.coreDown, coreRestarting: now.coreRestarting, state: now.state, phaseAt: now.phaseAt } : {}),
     });
   }
-  useStore.getState().refreshNotes();
+  // Only a core that answered can list them: the page can come up before it runs.
+  if (!failed) void useStore.getState().refreshNotes();
+  if (failed) {
+    const revision = stateRevision;
+    await replayDown();
+    if (revision === stateRevision && !useStore.getState().coreDown) {
+      const message = tries < 59 ? '点声核心连接异常，正在重试…' : '点声核心连接异常，请稍后重试';
+      useStore.setState((s) => ({ state: { phase: 'error', message }, phaseAt: phaseAt(s, { phase: 'error', message }), micAt: null }));
+      if (!tries && !useStore.getState().ready) useStore.getState().notify(message, 'error');
+    }
+    if (tries < 59) window.setTimeout(() => { void loadSnapshot(listening, tries + 1); }, 1000);
+  }
 }
 
 export async function act<T = any>(method: string, params?: Record<string, unknown>): Promise<T | null> {

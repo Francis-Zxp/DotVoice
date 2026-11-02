@@ -6,17 +6,18 @@
    the window is shown and focused, handed back the moment it is not; lib/wizard). */
 import { AnimatePresence, motion } from 'motion/react';
 import { ArrowLeft, ArrowRight, Check, Loader2, Mic, MousePointerClick, NotebookPen, Presentation, RotateCcw, Sparkles } from 'lucide-react';
-import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { call } from '../lib/bridge';
-import { ENGINE_TITLE, engineToneVars, handedTo, HELP, hotkeyWarnings, missing, SECRET, STYLE_TEXT, switchText, VOLC_RESOURCES } from '../lib/engine';
+import { ENGINE_TITLE, engineToneVars, handedTo, HELP, hotkeyWarnings, missing, SECRET, STYLE_TEXT, switchText } from '../lib/engine';
 import { act, levels, useStore } from '../lib/store';
 import type { EngineKind, EnginePrefs, HotkeyApp, Prefs } from '../lib/types';
-import { closeStep, hasUnsavedSecret, hotkeyChoice, renewWhileActive, trapTab, typedThisRound, windowPresence } from '../lib/wizard';
+import { describedModel, micPhase, presentPen, recordingModel, recordKey } from '../lib/devices';
+import { cheatSheet, closeStep, escapeInField, hasUnsavedSecret, hotkeyChoice, renewWhileActive, trapTab, tryWords, typedThisRound, volcResourceChoice, windowPresence } from '../lib/wizard';
 import { LiveWave } from '../overlay/LiveWave';
 import { DEFAULT_ENGINE, ENGINE_ICON } from '../pages/EngineSection';
 import { BaseusArt, Pv60Art } from './DeviceArt';
 import { HelpLink, KeyCaps, SecretField, setEngine, TestButton, useEngineData } from './EngineParts';
-import { Segmented, spring, Tip } from './ui';
+import { Segmented, spring, Tip, useReducedMotion } from './ui';
 import { VoiceScore } from './VoiceScore';
 
 const STEPS = ['设备', '语音引擎', '试一句', '完成'] as const;
@@ -76,26 +77,42 @@ function Wizard() {
   latestClose.current = requestClose;
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
-      latestClose.current(!!(e.target as HTMLElement)?.closest?.('input, textarea'));
+      // A field that used Esc itself (back to a saved key, a typed setting restored) says so.
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      latestClose.current(escapeInField(e.target as HTMLElement | null));
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, []);
-  // Focus starts inside the dialog and Tab never leaves it (the page behind stays out of reach).
+  // Focus starts inside the dialog and never leaves it (the page behind stays out of reach). Tab is
+  // caught at the window, not on the dialog: a step that replaced the focused button left focus on
+  // <body>, where a dialog-level handler never ran. Focus landing outside (a click on the title bar)
+  // comes back.
   useEffect(() => {
     const box = dialog.current;
     if (box && !box.contains(document.activeElement)) box.focus({ preventScroll: true });
+    const onTab = (e: KeyboardEvent) => {
+      const box = dialog.current;
+      if (e.key !== 'Tab' || !box) return;
+      const items = [...box.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((el) => el.getClientRects().length > 0);
+      const index = trapTab(items.indexOf(document.activeElement as HTMLElement), items.length, e.shiftKey);
+      if (index >= 0) {
+        e.preventDefault();
+        items[index].focus();
+      }
+    };
+    const onFocus = (e: FocusEvent) => {
+      const box = dialog.current;
+      if (box && e.target instanceof Node && !box.contains(e.target)) box.focus({ preventScroll: true });
+    };
+    window.addEventListener('keydown', onTab, true);
+    document.addEventListener('focusin', onFocus);
+    return () => { window.removeEventListener('keydown', onTab, true); document.removeEventListener('focusin', onFocus); };
   }, []);
-  function trapFocus(e: ReactKeyboardEvent<HTMLDivElement>) {
-    if (e.key !== 'Tab' || !dialog.current) return;
-    const items = [...dialog.current.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((el) => el.getClientRects().length > 0);
-    const index = trapTab(items.indexOf(document.activeElement as HTMLElement), items.length, e.shiftKey);
-    if (index >= 0) {
-      e.preventDefault();
-      items[index].focus();
-    }
-  }
+  useEffect(() => {
+    const box = dialog.current;
+    if (box && !box.contains(document.activeElement)) box.focus({ preventScroll: true });
+  }, [step]);
 
   async function finish() {
     const data = await act<Prefs>('prefs_set', { patch: { setup: { done: true } } });
@@ -117,8 +134,8 @@ function Wizard() {
 
   return (
     <motion.div className="wizard-scrim" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0, transition: { duration: .18 } }}>
-      <motion.div ref={dialog} role="dialog" aria-modal="true" aria-label="配置向导" className="wizard floating" tabIndex={-1}
-        onKeyDown={trapFocus} initial={{ opacity: 0, scale: .965, y: 18 }} animate={{ opacity: 1, scale: 1, y: 0 }} exit={{ opacity: 0, scale: .975, y: 8 }}
+      <motion.div ref={dialog} role="dialog" aria-modal="true" aria-label="配置向导" className="wizard floating lg-thick" tabIndex={-1}
+        initial={{ opacity: 0, scale: .965, y: 18 }} animate={{ opacity: 1, scale: 1, y: 0 }} exit={{ opacity: 0, scale: .975, y: 8 }}
         transition={spring.soft}>
         <header className="wizard-head">
           <div className="min-w-0">
@@ -205,11 +222,18 @@ function DeviceStep() {
   const [since] = useState(() => Date.now());
   const [heard, setHeard] = useState(false);
   const bar = useRef<HTMLElement>(null);
-  const device = devices.find((d) => d.id === selected);
+  // The pen described is the one plugged in, whatever an older preference says (B25); with both
+  // receivers plugged in, both are listed and either pen's record key passes the test.
+  const presentIds = devices.filter((d) => d.present).map((d) => d.id);
+  const both = presentPen(presentIds, selected) === 'both';
+  const described = describedModel(presentIds, selected);
+  const device = devices.find((d) => d.id === described);
   const present = !!device?.present;
-  const pens = instances.filter((p) => p.present && p.model === selected).length;
+  const pens = instances.filter((p) => p.present && (both || p.model === described)).length;
   const key = lastKey && lastKey.at >= since ? lastKey : null;
-  const keyName = selected === 'pv60' ? '语音键' : '⑥';
+  const keyName = described === 'pv60' ? '语音键' : '⑥';
+  const keyWords = recordKey(presentIds, selected);
+  const receivers = both ? devices.filter((d) => d.present).map((d) => d.name).join('、') : device?.name ?? '翻页笔';
 
   // Microphone levels while this step shows and the window is in front (the core opens the
   // pen's microphone for it; hidden or behind another app, it is let go at once).
@@ -222,24 +246,24 @@ function DeviceStep() {
     if (level > 0.05) setHeard(true);
   }), []);
 
-  const Art = selected === 'pv60' ? Pv60Art : BaseusArt;
+  const Art = described === 'pv60' ? Pv60Art : BaseusArt;
   return (
     <div className="wizard-split">
       <div className="wizard-art">
         <Art className="h-full w-full" highlight={key ? undefined : '6'} />
       </div>
       <div className="grid content-start gap-3">
-        <p className="muted text-[13px] leading-relaxed">插上接收器、打开笔的开关，然后对着笔说几句、按一下 {keyName}。三项都打勾最好；没有也可以先继续。</p>
+        <p className="muted text-[13px] leading-relaxed">插上接收器、打开笔的开关，然后对着笔说几句、按一下 {keyWords}。三项都打勾最好；没有也可以先继续。</p>
         <div className="well">
           <CheckRow ok={present} icon={<span className="text-[12px] font-bold">1</span>} title="接收器"
-            detail={present ? `${device?.name ?? '翻页笔'}${pens > 1 ? ` · ${pens} 支笔在线` : ''}` : '没有检测到：插上接收器，打开笔的开关'} />
+            detail={present ? `${receivers}${pens > 1 ? ` · ${pens} 支笔在线` : ''}` : '没有检测到：插上接收器，打开笔的开关'} />
           <CheckRow ok={heard} icon={<Mic size={14} />} title="麦克风"
             detail={meter && !meter.ok ? meter.message : heard ? `听到了 · ${device?.microphone ?? '翻页笔麦克风'}` : `对着笔说几句话 · ${device?.microphone ?? '翻页笔麦克风'}`}
             bad={!!meter && !meter.ok}>
             <span className="meter" aria-hidden="true"><i ref={bar} /></span>
           </CheckRow>
           <CheckRow ok={!!key} icon={<span className="text-[12px] font-bold">{keyName}</span>} title="录音键"
-            detail={key ? `收到了（${key.action === 'stop' ? '结束' : '开始'}信号）` : `按一下笔上的 ${keyName} 试试`} />
+            detail={key ? `收到了（${key.action === 'stop' ? '结束' : '开始'}信号）` : `按一下笔上的 ${keyWords} 试试`} />
         </div>
       </div>
     </div>
@@ -259,7 +283,7 @@ function CheckRow({ ok, icon, title, detail, bad, children }: { ok: boolean; ico
       </span>
       <span className="min-w-0 flex-1">
         <span className="block text-[13.5px] font-semibold">{title}</span>
-        <span className="block truncate text-[12px]" style={{ color: bad ? 'var(--bad)' : 'var(--text-3)' }}>{detail}</span>
+        <span className="block truncate text-[12px]" style={{ color: bad ? 'var(--bad-text)' : 'var(--text-3)' }}>{detail}</span>
       </span>
       {children}
     </div>
@@ -330,13 +354,14 @@ function ChoiceCard({ on, kind, title, badge, desc, current, onPick, children }:
 }
 
 function VolcQuick({ engine }: { engine: EnginePrefs }) {
+  const resource = volcResourceChoice(engine.volc.resource_id);
   return (
     <div className="grid gap-3">
       <div className="quick-row"><span className="quick-label">API Key</span><SecretField name={engine.volc.auth === 'key' ? SECRET.volcKey : SECRET.volcToken}
         label={engine.volc.auth === 'key' ? '豆包 API Key' : '豆包 Access Token'} placeholder={engine.volc.auth === 'key' ? '粘贴新版控制台的 API Key' : '粘贴 Access Token'} /></div>
       <div className="quick-row"><span className="quick-label">资源</span>
-        <Segmented label="豆包资源" size="sm" value={VOLC_RESOURCES.some((r) => r.id === engine.volc.resource_id) ? engine.volc.resource_id : VOLC_RESOURCES[0].id}
-          onChange={(resource_id) => setEngine({ volc: { resource_id } })} options={VOLC_RESOURCES.map((r) => ({ value: r.id as string, label: r.label }))} />
+        <Segmented label="豆包资源" size="sm" value={resource.value}
+          onChange={(resource_id) => setEngine({ volc: { resource_id } })} options={resource.options} />
       </div>
       <p className="faint text-[12px] leading-relaxed">在火山引擎「豆包语音」新版控制台创建 API Key，并开通<b>流式语音识别模型 2.0</b>（与上面的小时版 / 并发版一致）。旧版控制台的 App ID + Token 在设置里填写。</p>
       <TestButton kind="volc"><span className="engine-help"><HelpLink url={HELP.volcConsole}>火山引擎控制台</HelpLink><HelpLink url={HELP.volcDocs}>文档</HelpLink></span></TestButton>
@@ -378,17 +403,27 @@ function TryStep({ onBack }: { onBack: () => void }) {
   const state = useStore((s) => s.state);
   const engine = useStore((s) => s.engine);
   const result = useStore((s) => s.wizardResult);
-  const reduced = useStore((s) => !!s.prefs?.appearance.reduced_motion);
-  // The Hanvon PV60 records with its voice key, not ⑥ (as in step 1).
-  const pv60 = useStore((s) => s.selected) === 'pv60';
-  const keyName = pv60 ? '语音键' : '⑥';
+  const devices = useStore((s) => s.devices);
+  const instances = useStore((s) => s.instances);
+  const selected = useStore((s) => s.selected);
+  const reduced = useReducedMotion();
+  const phase = state.phase;
+  // The Hanvon PV60 records with its voice key, not ⑥ (as in step 1), always 单击切换: pressed, not
+  // held (its press and release arrive together; an older saved 按住说话 is moved over by the core).
+  // Before a recording: the pens plugged in (both: both keys); while one runs: the pen that records
+  // (a PV60 press while BS-OH085 is the preferred model says 语音键, B25).
+  const idle = presentPen(devices.filter((d) => d.present).map((d) => d.id), selected);
+  const pen = phase === 'starting' || phase === 'recording' || phase === 'processing' ? recordingModel(state, instances, selected) : idle;
+  const words = tryWords(pen, 'toggle', engine.label);
+  const keyName = words.key;
+  // A PV60 microphone still opening is not listening yet (the start cue plays once it is live).
+  const mic = micPhase(state);
   const [since] = useState(() => Date.now());
   const [arming, setArming] = useState(false);
   const [typed, setTyped] = useState('');
   const baseline = useRef('');
   const box = useRef<HTMLTextAreaElement>(null);
   const fresh = result && result.at >= since ? result : null;
-  const phase = state.phase;
   // The text box as this round began: only new text counts as the other app typing.
   useEffect(() => { if (phase === 'starting' || phase === 'recording') baseline.current = typed; }, [phase]);  // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
@@ -405,7 +440,7 @@ function TryStep({ onBack }: { onBack: () => void }) {
   let body: ReactNode;
   if (phase === 'disconnected') {
     body = (
-      <Stage tone="calm" title="语音输入已暂停" text={`启用后按住 ${keyName} 说一句话。`}>
+      <Stage tone="calm" title="语音输入已暂停" text={words.paused}>
         <button className="btn btn-primary" disabled={arming} onClick={arm}>{arming ? <Loader2 size={14} className="animate-spin" /> : <Mic size={15} />}启用语音</button>
       </Stage>
     );
@@ -416,9 +451,16 @@ function TryStep({ onBack }: { onBack: () => void }) {
           <button className="btn btn-ghost btn-sm" onClick={onBack}>回到上一步检查</button></span>
       </Stage>
     );
+  } else if (mic) {
+    // Not "正在听" before the microphone is live: words said now would be lost. A stop pressed
+    // meanwhile is the tail with nothing heard, never "press again".
+    body = (
+      <Stage tone="calm" spinner title={mic === 'unheard' ? '正在收尾…' : mic === 'slow' ? '麦克风还在打开' : '开麦中…'}
+        text={mic === 'unheard' ? '还没收到笔的声音，马上结束' : mic === 'slow' ? '还没收到笔的声音；没反应就再按一次语音键结束，然后重来' : '响提示音后再开口'} />
+    );
   } else if (phase === 'recording') {
     body = (
-      <Stage tone="live" title="正在听…" text={`说完松开 ${keyName}（短按开始的话，再按一下）。`}>
+      <Stage tone="live" title="正在听…" text={words.listening}>
         <span className="mode-input block"><LiveWave width={360} height={60} state="listening" tone="input-wizard" reduced={reduced} /></span>
       </Stage>
     );
@@ -441,21 +483,22 @@ function TryStep({ onBack }: { onBack: () => void }) {
       <div className="try-result" data-wizard-result>
         <VoiceScore text={fresh.text.trim() || '没有识别到文字'} stage="answer" envelope={fresh.envelope ?? null} size={24} reduced={reduced} />
         <p className="try-ok"><Check size={14} strokeWidth={2.8} />{fresh.text.trim() ? `${engine.label}识别成功` : '没有识别到文字'}
-          {fresh.seconds != null && <span className="faint num"> · 松开后 {fresh.seconds.toFixed(1)} 秒</span>}</p>
+          {fresh.seconds != null && <span className="faint num"> · {words.ended} {fresh.seconds.toFixed(1)} 秒</span>}</p>
         <p className="faint text-[12px]">文字只显示在这里，没有输入到别处。想再试，就再按一次 {keyName}。</p>
       </div>
     );
   } else {
-    body = <Stage tone="calm" title={`按住 ${keyName} 说一句话`} text={external ? `松开后，${engine.label} 会把文字输入到下面的框里。` : '松开后结果显示在这里，不会输入到别的窗口。'} />;
+    body = <Stage tone="calm" title={words.begin} text={external ? words.external : words.local} />;
   }
-  const Art = pv60 ? Pv60Art : BaseusArt;
+  // Both plugged in and nothing recording: the preferred model's picture (both keys are named).
+  const Art = (pen === 'both' ? selected : pen) === 'pv60' ? Pv60Art : BaseusArt;
   return (
     <div className="wizard-split">
       <div className="wizard-art"><Art className="h-full w-full" highlight="6" /></div>
       <div className="grid content-start gap-3">
-        <div className="try-stage glass-flat">
+        <div className="try-stage glass-flat" data-mic={mic ?? undefined}>
           <AnimatePresence mode="popLayout" initial={false}>
-            <motion.div key={`${phase}-${fresh?.at ?? 0}`} initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }}
+            <motion.div key={`${phase}-${mic ?? ''}-${fresh?.at ?? 0}`} initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: -6, transition: { duration: .12 } }} transition={spring.soft}>{body}</motion.div>
           </AnimatePresence>
         </div>
@@ -483,8 +526,9 @@ function Stage({ tone, title, text, spinner, children }: { tone: 'calm' | 'live'
 }
 
 /* ── 4 完成 ──────────────────────────────────────────────────────────────── */
-const CHEATS: { key: string; title: string; text: string; icon?: typeof Mic }[] = [
-  { key: '⑥', title: '说话', text: '按住说话、松开结束；或短按开始、再短按结束' },
+/* talk: the record key (with another dictation app, says who types). */
+const CHEATS: { key: string; title: string; text: string; icon?: typeof Mic; talk?: boolean }[] = [
+  { key: '⑥', title: '说话', text: '按住说话、松开结束；或短按开始、再短按结束', talk: true },
   { key: '⑦', title: '模式 · 闪念笔记', text: '长按：在 输入 / 笔记 / 演示 之间切换；短按：记一条闪念笔记', icon: NotebookPen },
   { key: '⑤', title: '鼠标', text: '单击 = 左键 · 双击 = 双击 · 按住 = 移动光标，再按音量 +/− 上下滚动', icon: MousePointerClick },
   { key: '③', title: '抓起', text: '长按：抓起去框选、拖动；再按一下 ③ 放下' },
@@ -494,13 +538,23 @@ const CHEATS: { key: string; title: string; text: string; icon?: typeof Mic }[] 
 
 /* The Hanvon PV60: its voice key records; its other keys work once bound in settings. */
 const PV60_CHEATS: typeof CHEATS = [
-  { key: '语音键', title: '说话', text: '按住说话、松开结束；选了“单击切换”时按一下开始、再按一下结束' },
-  { key: '其他键', title: '自定义', text: '其他按键在「设置 → 按键 → 汉王」绑定后生效（需先启用语音）' },
+  { key: '语音键', title: '说话', text: '按一下开始、再按一下结束；响提示音后再开口', talk: true },
+  { key: '其他键', title: '自定义', text: '其他按键在「设置 → 按键 → PV60」绑定后生效（需先启用语音）' },
 ];
 
 function DoneStep() {
   const engine = useStore((s) => s.engine);
-  const items = useStore((s) => s.selected) === 'pv60' ? PV60_CHEATS : CHEATS;
+  // The keys of the pens plugged in (both receivers: both pens' keys), not the preferred model's (B25).
+  const pen = useStore((s) => presentPen(s.devices.filter((d) => d.present).map((d) => d.id), s.selected));
+  // ⑦ says only what it is still bound to (a cleared or moved binding drops its half).
+  const baseus = useStore((s) => s.bindings?.devices?.baseus);
+  const on7 = (slot: string) => !!baseus?.[slot]?.label?.includes('⑦');
+  const sheet = CHEATS.flatMap((item) => {
+    if (item.key !== '⑦' || !baseus) return [item];
+    const parts = [on7('toggle_mode') && '长按：在 输入 / 笔记 / 演示 之间切换', on7('quick_note') && '短按：记一条闪念笔记'].filter(Boolean);
+    return parts.length ? [{ ...item, text: parts.join('；') }] : [];
+  });
+  const items = cheatSheet(pen, sheet, PV60_CHEATS);
   return (
     <div className="grid gap-4">
       <div className="flex items-center gap-3">
@@ -513,7 +567,7 @@ function DoneStep() {
             <span className="key-badge">{item.key}</span>
             <span className="min-w-0">
               <span className="block text-[13.5px] font-semibold">{item.title}</span>
-              <span className="muted block text-[12.5px] leading-relaxed">{i === 0 && engine.external ? `${item.text}（交给 ${engine.label}）` : item.text}</span>
+              <span className="muted block text-[12.5px] leading-relaxed">{item.talk && engine.external ? `${item.text}（交给 ${engine.label}）` : item.text}</span>
             </span>
           </motion.div>
         ))}

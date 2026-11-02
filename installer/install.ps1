@@ -1,7 +1,47 @@
 ﻿param([switch]$Silent)
 $ErrorActionPreference = 'Stop'
+function Get-DotVoiceNativeProcessPath {
+    param([int]$ProcessId)
+    if (!('DotVoice.InstallProcessPath' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+namespace DotVoice {
+    public static class InstallProcessPath {
+        [DllImport("kernel32.dll", SetLastError=true)] public static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+        [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] public static extern bool QueryFullProcessImageName(IntPtr process, uint flags, StringBuilder path, ref uint length);
+        [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr handle);
+        public static string Read(uint pid) {
+            IntPtr handle = OpenProcess(0x1000, false, pid);
+            if (handle == IntPtr.Zero) return null;
+            try {
+                StringBuilder path = new StringBuilder(32768);
+                uint length = 32768;
+                return QueryFullProcessImageName(handle, 0, path, ref length) ? path.ToString() : null;
+            } finally { CloseHandle(handle); }
+        }
+    }
+}
+'@
+    }
+    return [DotVoice.InstallProcessPath]::Read($ProcessId)
+}
+
+function Get-DotVoiceProcessPath {
+    param($Process)
+    try { if ($Process.Path) { return $Process.Path } } catch { }
+    return Get-DotVoiceNativeProcessPath $Process.Id
+}
+
+function Test-DotVoiceInstallProcess {
+    param($Process, [string]$InstallRoot)
+    $path = Get-DotVoiceProcessPath $Process
+    return (!$path -or $path.StartsWith($InstallRoot + '\', [StringComparison]::OrdinalIgnoreCase))
+}
+
 $source = Join-Path $PSScriptRoot 'DotVoice'
-$programs = Join-Path $env:LOCALAPPDATA 'Programs'
+$programs = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs'
 $target = Join-Path $programs 'DotVoice'
 $manifest = Join-Path $source 'installed-files.json'
 $registryKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\DotVoice'
@@ -18,13 +58,14 @@ try {
         if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $entry.sha256) { throw ('安装文件损坏：' + $entry.path) }
         $copies.Add(@($file, $destination))
     }
-    # An elevated DotVoice (兼容管理员权限窗口) hides its path from this script: count it too.
-    # The logon task "DotVoice (管理员)" keeps working across upgrades (same DotVoice.exe path).
-    $live = Get-Process -Name DotVoice, dotvoice-core -ErrorAction SilentlyContinue | Where-Object { -not $_.Path -or $_.Path.StartsWith($target + '\', [StringComparison]::OrdinalIgnoreCase) }
+    # Query limited process information so an elevated protected copy does not block a per-user update.
+    # The protected administrator copy is refreshed by the running app after one confirmation.
+    # Silent installation never asks for UAC; the old protected copy remains available meanwhile.
+    $live = Get-Process -Name DotVoice, dotvoice-core -ErrorAction SilentlyContinue | Where-Object { Test-DotVoiceInstallProcess $_ $target }
     if ($live) { throw '请右键托盘图标退出点声，然后重新安装。' }
     if (!$Silent) {
         Add-Type -AssemblyName System.Windows.Forms
-        $choice = [Windows.Forms.MessageBox]::Show("将点声安装到：`n$target`n`n会添加桌面和开始菜单快捷方式，并登记到 Windows 已安装的应用。", '安装点声 0.11.8', 'OKCancel', 'Information')
+        $choice = [Windows.Forms.MessageBox]::Show("将点声安装到：`n$target`n`n会添加桌面和开始菜单快捷方式，并登记到 Windows 已安装的应用。", '安装点声 0.14.9', 'OKCancel', 'Information')
         if ($choice -ne 'OK') { exit 0 }
     }
     New-Item -ItemType Directory -Path $programs -Force | Out-Null
@@ -44,7 +85,7 @@ try {
             Copy-Item -LiteralPath $copy[0] -Destination $copy[1]
         }
         Copy-Item -LiteralPath $manifest -Destination (Join-Path $target 'installed-files.json')
-        '{"version":"0.11.8","scope":"current-user"}' | Set-Content -LiteralPath (Join-Path $target 'installed.json') -Encoding UTF8
+        '{"version":"0.14.9","scope":"current-user"}' | Set-Content -LiteralPath (Join-Path $target 'installed.json') -Encoding UTF8
         $shell = New-Object -ComObject WScript.Shell
         foreach ($folder in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs'))) {
             $shortcut = $shell.CreateShortcut((Join-Path $folder '点声 DotVoice.lnk'))
@@ -55,8 +96,9 @@ try {
             $shortcut.Save()
         }
         New-Item -Path $registryKey -Force | Out-Null
-        $uninstall = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "' + (Join-Path $target 'uninstall.ps1') + '"'
-        $props = @{ DisplayName='点声 DotVoice'; DisplayVersion='0.11.8'; Publisher='DotVoice'; InstallLocation=$target; DisplayIcon=(Join-Path $target 'DotVoice.exe'); UninstallString=$uninstall; QuietUninstallString=($uninstall + ' -Silent'); InstallDate=(Get-Date -Format 'yyyyMMdd') }
+        $powershell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+        $uninstall = '"' + $powershell + '" -NoProfile -ExecutionPolicy Bypass -File "' + (Join-Path $target 'uninstall.ps1') + '"'
+        $props = @{ DisplayName='点声 DotVoice'; DisplayVersion='0.14.9'; Publisher='DotVoice'; InstallLocation=$target; DisplayIcon=(Join-Path $target 'DotVoice.exe'); UninstallString=$uninstall; QuietUninstallString=($uninstall + ' -Silent'); InstallDate=(Get-Date -Format 'yyyyMMdd') }
         foreach ($key in $props.Keys) { New-ItemProperty -Path $registryKey -Name $key -Value $props[$key] -PropertyType String -Force | Out-Null }
         foreach ($key in @('NoModify','NoRepair')) { New-ItemProperty -Path $registryKey -Name $key -Value 1 -PropertyType DWord -Force | Out-Null }
     } catch {

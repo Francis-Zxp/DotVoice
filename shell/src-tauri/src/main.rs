@@ -1,19 +1,23 @@
 // Release builds use the GUI subsystem: no console window.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod agent;
+mod agent_pipe;
 mod appearance;
 mod backdrop;
 mod core_client;
 mod elevation;
 mod magnifier;
 mod overlay;
+mod protected;
 mod shortcut;
 mod smoke;
 mod stage;
 mod tray;
+mod verified;
 mod winstyle;
 
-use core_client::CoreClient;
+use core_client::{CoreClient, Origin};
 use magnifier::Magnifier;
 use stage::StageState;
 use overlay::{OverlayState, Rect};
@@ -24,19 +28,21 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, Runtime, WindowEvent};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
-/// `--hidden` (the logon task) starts in the tray, unless a restart the user asked for
-/// (兼容管理员权限窗口) left the marker that says "show the window this once".
+/// The agent starts the ordinary UI with `--hidden`; normal shortcuts show it.
 static START_HIDDEN: OnceLock<bool> = OnceLock::new();
 
 fn start_hidden() -> bool {
     *START_HIDDEN.get_or_init(|| {
-        std::env::args().any(|a| a == elevation::HIDDEN) && !elevation::take_show_marker()
+        std::env::args().any(|a| a == elevation::HIDDEN)
     })
 }
 
 /// A normal start: the page load has shown the main window once (after that, a hidden
 /// window means the user put it in the tray).
 static PAGE_SHOWN: AtomicBool = AtomicBool::new(false);
+static ELEVATION_CHECKED: AtomicBool = AtomicBool::new(false);
+static ELEVATION_PAGES: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static ELEVATION_NOTICE: Mutex<Option<String>> = Mutex::new(None);
 
 /// Show the main window on its first finished page load only: Started comes before any CSS
 /// or script (an empty frame with just its shadow), and a later load keeps the tray choice.
@@ -52,7 +58,7 @@ pub fn show_main<R: Runtime>(app: &AppHandle<R>) {
     }
     // A second start can arrive while setup still builds the windows, before the core is
     // managed (it starts visible anyway).
-    if let Some(core) = app.try_state::<Arc<CoreClient>>() {
+    if let Some(core) = app.try_state::<Arc<CoreClient<R>>>() {
         core.notify("set_visible", json!({ "visible": true }));
     }
 }
@@ -90,11 +96,26 @@ fn on_second_start<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
+fn on_agent_attach(app: &AppHandle) {
+    let Some(core) = app.try_state::<Arc<CoreClient>>() else { return; };
+    if core.quitting.load(Ordering::SeqCst) || core.agent_connected() { return; }
+    let core = Arc::clone(&core);
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let result = async {
+            refuse_while_busy(&core).await?;
+            tauri::async_runtime::spawn_blocking(move || core.accept_agent_offer()).await.map_err(|e|e.to_string())?
+        }.await;
+        if let Err(error) = result { elevation_warning(&app, &error); }
+    });
+}
+
 pub fn quit(app: &AppHandle) {
     let core = Arc::clone(&app.state::<Arc<CoreClient>>());
     // Before anything else: a start from now on is relaunched, not shown by this instance.
     core.quitting.store(true, Ordering::SeqCst);
     shortcut::quitting(app);
+    tray::quitting_now(app);
     let app = app.clone();
     std::thread::spawn(move || {
         // Includes an in-flight device handoff, audio release and Tidepool restore.
@@ -110,13 +131,24 @@ type AppliedHotkeys = Option<(Option<Value>, Vec<(String, String)>)>;
 /// would repeat its "cannot register" notice each time.
 static LAST_HOTKEYS: Mutex<AppliedHotkeys> = Mutex::new(None);
 
-/// Apply `prefs.hotkeys` through `register(name, accelerator)`, after `clear` when the map
-/// changed. An unchanged map only retries its failed entries, silently (the program that
-/// held a key may have closed). Returns the new failures as (accelerator, error).
+/// The (name, accelerator) entries of a hotkey map that are set.
+fn hotkey_entries(map: Option<&Value>) -> impl Iterator<Item = (&String, &str)> {
+    map.and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, accelerator)| Some((name, accelerator.as_str().filter(|a| !a.is_empty())?)))
+}
+
+/// Apply `prefs.hotkeys` through `register(name, accelerator)` when the map changed, after
+/// `unregister(accelerator)` for each one the previous map actually registered. One at a
+/// time, never the plugin's unregister_all: that one holds the plugin's lock while it waits
+/// for the main thread, whose WM_HOTKEY handler may be waiting for that very lock (B43).
+/// An unchanged map only retries its failed entries, silently (the program that held a key
+/// may have closed). Returns the new failures as (accelerator, error).
 fn sync_hotkeys(
     last: &Mutex<AppliedHotkeys>,
     prefs: &Value,
-    clear: impl FnOnce(),
+    mut unregister: impl FnMut(&str),
     mut register: impl FnMut(&str, &str) -> Result<(), String>,
 ) -> Vec<(String, String)> {
     let wanted = prefs.get("hotkeys").cloned();
@@ -125,10 +157,15 @@ fn sync_hotkeys(
         failed.retain(|(name, accelerator)| register(name.as_str(), accelerator.as_str()).is_err());
         return Vec::new();
     }
-    clear();
+    if let Some((applied, failed)) = last.as_ref() {
+        for (name, accelerator) in hotkey_entries(applied.as_ref()) {
+            if !failed.iter().any(|(n, a)| n == name && a == accelerator) {
+                unregister(accelerator);
+            }
+        }
+    }
     let (mut failed, mut errors) = (Vec::new(), Vec::new());
-    for (name, accelerator) in wanted.as_ref().and_then(Value::as_object).into_iter().flatten() {
-        let Some(accelerator) = accelerator.as_str().filter(|a| !a.is_empty()) else { continue };
+    for (name, accelerator) in hotkey_entries(wanted.as_ref()) {
         if let Err(error) = register(name, accelerator) {
             failed.push((name.clone(), accelerator.to_string()));
             errors.push((accelerator.to_string(), error));
@@ -148,18 +185,28 @@ fn hotkey_problem(accelerator: &str) -> &'static str {
     }
 }
 
+/// 'ready' and 'prefs' arrive on the core-reader thread; hotkeys change on the main thread
+/// (B43). There the plugin's register/unregister run inline instead of posting to the main
+/// thread and blocking, so nothing waits on the main thread while a WM_HOTKEY queued ahead
+/// of it waits on the plugin. Tasks run in order, so a newer map is applied last.
+fn apply_hotkeys_on_main(app: &AppHandle, prefs: &Value) {
+    let (handle, prefs) = (app.clone(), prefs.clone());
+    let _ = app.run_on_main_thread(move || apply_hotkeys(&handle, &prefs));
+}
+
 /// Register the user's global shortcuts; an invalid one is reported, not fatal.
 fn apply_hotkeys(app: &AppHandle, prefs: &Value) {
     let shortcuts = app.global_shortcut();
-    let clear = || {
-        let _ = shortcuts.unregister_all();
+    let unregister = |accelerator: &str| {
+        let _ = shortcuts.unregister(accelerator);
     };
-    let errors = sync_hotkeys(&LAST_HOTKEYS, prefs, clear, |name, accelerator| {
+    let errors = sync_hotkeys(&LAST_HOTKEYS, prefs, unregister, |name, accelerator| {
         let name = name.to_string();
         shortcuts
             .on_shortcut(accelerator, move |app, _shortcut, event| {
                 if event.state() == ShortcutState::Pressed {
-                    app.state::<Arc<CoreClient>>().notify("hotkey", json!({ "name": name }));
+                    // With an id: a refusal (no core, a switch still running) shows on the capsule.
+                    app.state::<Arc<CoreClient>>().request(Origin::Hotkey, "hotkey", json!({ "name": name }));
                 }
             })
             .map_err(|error| error.to_string())
@@ -179,6 +226,9 @@ fn apply_hotkeys(app: &AppHandle, prefs: &Value) {
 /// Core events that the shell itself acts on (tray, hotkeys, overlay position).
 fn on_core_event(app: &AppHandle, event: &str, data: &Value) {
     match event {
+        "notice" if ELEVATION_PAGES.load(Ordering::SeqCst) != 3 => {
+            if let Some(message) = data.as_str() { *ELEVATION_NOTICE.lock().unwrap() = Some(message.to_string()); }
+        }
         "ready" => {
             reconcile_elevation(app, data["prefs"]["general"]["run_elevated"].as_bool());
             let phase = data["state"]["phase"].as_str().unwrap_or("disconnected");
@@ -189,7 +239,8 @@ fn on_core_event(app: &AppHandle, event: &str, data: &Value) {
             tray::update_phase(app, phase, data["armed"].as_bool().unwrap_or(false));
             tray::update_mode(app, data["destination"].as_str().unwrap_or("input"));
             tray::set_core_available(app, true);
-            apply_hotkeys(app, &data["prefs"]);
+            tray::set_elevation_failed(app, data["prefs"]["general"]["run_elevated"] == true && !core_client::agent_status().0);
+            apply_hotkeys_on_main(app, &data["prefs"]);
             appearance::apply(app, &data["prefs"]);
             overlay::apply_prefs(app, &data["prefs"]);
             // A core restarted while the window sits in the tray starts visible: tell it. Not
@@ -248,10 +299,13 @@ fn on_core_event(app: &AppHandle, event: &str, data: &Value) {
             }
         }
         "prefs" => {
+            if data["general"]["run_elevated"] == true && !ELEVATION_CHECKED.load(Ordering::SeqCst) {
+                reconcile_elevation(app, Some(true));
+            }
             if let Some(zoom) = data["present"]["zoom"].as_f64() {
                 magnifier::set_zoom(zoom);
             }
-            apply_hotkeys(app, data);
+            apply_hotkeys_on_main(app, data);
             appearance::apply(app, data);
             shortcut::apply_prefs(app, data);
             overlay::apply_prefs(app, data);
@@ -261,26 +315,43 @@ fn on_core_event(app: &AppHandle, event: &str, data: &Value) {
             app.state::<Magnifier>().stop();
             stage::hide(app);
             // Not "ready" any more; the next core's ready snapshot sets the real state.
-            tray::update_phase(app, "error", false);
+            tray::update_phase(app, "core_down", false);
             tray::set_core_available(app, false);
+            tray::set_elevation_failed(app, core_client::agent_status().1.is_some());
+        }
+        // No core could be started (the shell's report, retried on a schedule), or a core
+        // said why it stops (its core_exit follows).
+        "fatal" => {
+            reconcile_elevation(app, None);
+            tray::update_phase(app, "core_down", false);
+            tray::set_core_available(app, false);
+            tray::set_elevation_failed(app, core_client::agent_status().1.is_some());
         }
         _ => {}
     }
 }
 
+/// A page's request. A page that (re)loads while no core runs fails its first snapshot with
+/// the reason and reads the rest from core_status (whether the shell is restarting the core);
+/// nothing is replayed to it as an event.
 #[tauri::command]
-async fn core_call(
-    core: tauri::State<'_, Arc<CoreClient>>,
-    method: String,
-    params: Option<Value>,
-) -> Result<Value, String> {
+async fn core_call<R: Runtime>(app: AppHandle<R>, method: String, params: Option<Value>) -> Result<Value, String> {
+    let core = Arc::clone(&app.state::<Arc<CoreClient<R>>>());
     // Tidepool hand-off may legitimately wait up to ~20 s for its receiver.
     core.call(&method, params.unwrap_or(Value::Null), Duration::from_secs(40)).await
 }
 
+/// The running core's ready snapshot; None once that core has exited (B45).
 #[tauri::command]
 fn core_ready(core: tauri::State<'_, Arc<CoreClient>>) -> Option<Value> {
     core.ready.lock().unwrap().clone()
+}
+
+/// {running, ready, down}: why no core runs ({message, fatal, retry_in} when none could be
+/// started, {message, code, restarting} after an exit), for a page that loads afterwards.
+#[tauri::command]
+fn core_status(core: tauri::State<'_, Arc<CoreClient>>) -> Value {
+    core.status()
 }
 
 #[tauri::command]
@@ -374,18 +445,89 @@ fn is_smoke() -> bool {
 
 /// prefs general.run_elevated mirrors whether the logon task exists for this DotVoice.exe
 /// (it is gone after an uninstall, or was deleted by hand): the task is the truth.
+fn begin_elevation_watch(used: bool, started: &AtomicBool) -> bool {
+    used && !started.swap(true, Ordering::SeqCst)
+}
+
+fn end_elevation_watch(started: &AtomicBool, used: impl FnOnce() -> bool) -> bool {
+    started.store(false, Ordering::SeqCst);
+    used()
+}
+
 fn reconcile_elevation(app: &AppHandle, saved: Option<bool>) {
     if is_smoke() {
         return;
     }
     let app = app.clone();
     std::thread::spawn(move || {
+        if !protected::in_use(saved == Some(true)) { return; }
         let task = elevation::query_task() == elevation::TaskState::Ours;
         if saved != Some(task) {
             app.state::<Arc<CoreClient>>()
                 .notify("prefs_set", json!({ "patch": { "general": { "run_elevated": task } } }));
         }
+        if begin_elevation_watch(true, &ELEVATION_CHECKED) {
+            let mut revision = protected::source_revision();
+            offer_elevation_refresh(&app);
+            loop {
+                std::thread::sleep(Duration::from_secs(30));
+                if app.state::<Arc<CoreClient>>().quitting.load(Ordering::SeqCst) { break; }
+                if !protected::in_use(false) {
+                    if end_elevation_watch(&ELEVATION_CHECKED, || protected::in_use(false)) {
+                        reconcile_elevation(&app, None);
+                    }
+                    break;
+                }
+                let next = protected::source_revision();
+                if next != revision {
+                    revision = next;
+                    offer_elevation_refresh(&app);
+                }
+            }
+        }
     });
+}
+
+fn elevation_warning(app: &AppHandle, message: &str) {
+    if ELEVATION_PAGES.load(Ordering::SeqCst) != 3 {
+        *ELEVATION_NOTICE.lock().unwrap() = Some(message.to_string());
+        return;
+    }
+    let _ = app.emit("core://event", json!({"event":"notice","data":message}));
+    let _ = app.emit("core://event", json!({"event":"refusal","data":{
+        "reason":"elevation-protection", "title":"管理员启动设置", "hint":message,
+        "pen_label":"", "owner_label":"", "latched":false,
+        "at":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d|d.as_secs_f64()).unwrap_or(0.0)
+    }}));
+}
+
+fn offer_elevation_refresh(app: &AppHandle) {
+    let Some(copy) = elevation::refresh_status(&app.state::<Arc<CoreClient>>()) else { return; };
+    if copy["offer_pending"] != true { return; }
+    protected::remember_offer(&copy);
+    let text = elevation_offer_text(&copy);
+    let owner = app.get_webview_window("main").and_then(|w|w.hwnd().ok()).map(|h|h.0 as isize).unwrap_or(0);
+    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<_>>();
+    let accepted = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(owner as _, wide(&text).as_ptr(), wide("点声 · 更新管理员组件").as_ptr(), windows_sys::Win32::UI::WindowsAndMessaging::MB_YESNO | windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONQUESTION | windows_sys::Win32::UI::WindowsAndMessaging::MB_DEFBUTTON2) == windows_sys::Win32::UI::WindowsAndMessaging::IDYES };
+    if !accepted {
+        elevation_warning(app, "点声已使用普通模式，可稍后在设置中更新管理员组件。");
+        return;
+    }
+    show_main(app);
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(error) = elevation_refresh(app.clone()).await { elevation_warning(&app, &error); }
+    });
+}
+
+fn elevation_offer_text(copy: &Value) -> String {
+    if copy["agent_capable"] != true {
+        let version = copy["source_version"].as_str().map(|v| format!("到 {v} ")).unwrap_or_default();
+        format!("管理员组件需要更新{version}才能用于管理员窗口。现在更新吗？\n\n会出现一次 Windows 管理员确认。选择“否”时，点声以普通权限运行。")
+    } else {
+        // The agent serves only its own version, so the old components cannot be kept in use.
+        format!("管理员组件可更新到版本 {}。现在更新吗？\n\n会出现一次 Windows 管理员确认。选择“否”时，点声以普通权限运行，可稍后在设置中更新。", copy["source_version"].as_str().unwrap_or("?"))
+    }
 }
 
 /// Settings → 通用 → 兼容管理员权限窗口: elevated or not, possible or not, the task.
@@ -404,121 +546,91 @@ async fn refuse_while_busy(core: &CoreClient) -> Result<(), String> {
     Ok(())
 }
 
-/// How long a restart the user asked for waits for a session that began meanwhile.
-const IDLE_WAIT: Duration = Duration::from_secs(30);
-
-/// Ask `idle` every `every` until it says yes; false once `wait` has passed.
-async fn wait_for<F, Fut>(mut idle: F, wait: Duration, every: Duration) -> bool
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = bool>,
-{
-    let deadline = std::time::Instant::now() + wait;
-    loop {
-        if idle().await {
-            return true;
-        }
-        if std::time::Instant::now() >= deadline {
-            return false;
-        }
-        tokio::time::sleep(every).await;
-    }
-}
-
-/// The relauncher waits until this instance is gone; quit gracefully after a moment, so
-/// the page can say why it closes.
-fn restart_into(app: &AppHandle, how: elevation::Relaunch) -> Result<(), String> {
-    elevation::spawn_relauncher(how)?;
-    RELAUNCH_QUEUED.store(true, Ordering::SeqCst);
-    let app = app.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(600));
-        quit(&app);
-    });
-    Ok(())
-}
-
-/// 兼容管理员权限窗口 is on but this copy is not elevated (a hand-over that failed):
-/// restart through the logon task - no prompt.
+/// The interface stays alive while the core changes ownership.
 #[tauri::command]
 async fn elevation_restart(app: AppHandle) -> Result<Value, String> {
-    if is_smoke() {
-        return Err("界面自检模式不更改管理员设置。".into());
-    }
-    if elevation::token().elevated {
-        return Ok(json!({ "restarting": false }));
-    }
-    let task = tauri::async_runtime::spawn_blocking(elevation::query_task).await.map_err(|e| e.to_string())?;
-    if task != elevation::TaskState::Ours {
-        return Err("没有找到点声的管理员启动任务，请重新开启兼容管理员权限窗口".into());
-    }
+    if is_smoke() { return Err("界面自检模式不更改管理员设置。".into()); }
     let core = Arc::clone(&app.state::<Arc<CoreClient>>());
     refuse_while_busy(&core).await?;
-    restart_into(&app, elevation::Relaunch::Task { show: true })?;
-    Ok(json!({ "restarting": true }))
+    let reconnect = Arc::clone(&core);
+    tauri::async_runtime::spawn_blocking(move || reconnect.reconnect_agent()).await.map_err(|e|e.to_string())??;
+    Ok(json!({"restarting":false,"connected":core.agent_connected(),"warning":core_client::agent_status().1}))
 }
 
-/// Turn 兼容管理员权限窗口 on or off (only ever from the user's switch): the logon task
-/// (one UAC prompt when not elevated), the mirrored setting, then a graceful restart
-/// into the other integrity level when this instance is on the wrong side.
-#[tauri::command]
-async fn elevation_set(app: AppHandle, enabled: bool) -> Result<Value, String> {
-    if is_smoke() {
-        return Err("界面自检模式不更改管理员设置。".into());
-    }
+async fn change_elevation(app: AppHandle, op: elevation::TaskOp, enabled: bool) -> Result<Value, String> {
     let core = Arc::clone(&app.state::<Arc<CoreClient>>());
     refuse_while_busy(&core).await?;
-    let token = elevation::token();
-    if enabled && !token.can_elevate {
-        return Err("当前 Windows 账户不是管理员，无法以管理员身份运行点声".into());
+    let pause = core.pause_for_maintenance().await?;
+    let owner = app.get_webview_window("main").and_then(|w|w.hwnd().ok()).map(|h|h.0 as isize).unwrap_or(0);
+    tauri::async_runtime::spawn_blocking(move || elevation::change_task(op, owner)).await.map_err(|e|e.to_string())??;
+    pause.retain();
+    let resume = Arc::clone(&core);
+    tauri::async_runtime::spawn_blocking(move || resume.resume_after_maintenance(enabled)).await.map_err(|e|e.to_string())??;
+    core.notify("prefs_set", json!({"patch":{"general":{"run_elevated":enabled}}}));
+    Ok(json!({"restarting":false,"connected":core.agent_connected(),"warning":core_client::agent_status().1}))
+}
+
+#[tauri::command]
+async fn elevation_refresh(app: AppHandle) -> Result<Value, String> {
+    if is_smoke() { return Err("界面自检模式不更改管理员设置。".into()); }
+    let copy = tauri::async_runtime::spawn_blocking(|| elevation::status(false)).await.map_err(|e|e.to_string())?;
+    let op = elevation_refresh_op(&copy)?;
+    protected::remember_offer(&copy);
+    let result = change_elevation(app, op, true).await;
+    if result.as_ref().is_err_and(|e| !elevation::cancelled(e)) { protected::forget_offer(); }
+    result
+}
+
+#[tauri::command]
+async fn elevation_set(app: AppHandle, enabled: bool) -> Result<Value, String> {
+    if is_smoke() { return Err("界面自检模式不更改管理员设置。".into()); }
+    if enabled && !elevation::token().can_elevate { return Err("当前 Windows 账户不是管理员，无法开启管理员核心".into()); }
+    change_elevation(app, if enabled {elevation::TaskOp::Create} else {elevation::TaskOp::Delete}, enabled).await
+}
+
+fn elevation_refresh_op(copy: &Value) -> Result<elevation::TaskOp, String> {
+    if copy["source_verified"] == true && copy["task"] == "ours" {
+        return Ok(if copy["agent_capable"] != true {elevation::TaskOp::Create} else {elevation::TaskOp::Refresh});
     }
-    let owner = app
-        .get_webview_window("main")
-        .and_then(|w| w.hwnd().ok())
-        .map(|h| h.0 as isize)
-        .unwrap_or(0);
-    let op = if enabled { elevation::TaskOp::Create } else { elevation::TaskOp::Delete };
-    tauri::async_runtime::spawn_blocking(move || elevation::change_task(op, owner))
-        .await
-        .map_err(|e| e.to_string())??;
-    // The mirror (the core emits 'prefs' itself); the task is what counts, so a failed save
-    // is corrected by the next start's reconcile_elevation.
-    let _ = core
-        .call("prefs_set", json!({ "patch": { "general": { "run_elevated": enabled } } }), Duration::from_secs(10))
-        .await;
-    // On the wrong side now: restart there (the relauncher waits until this one is gone).
-    let restart = if enabled && !token.elevated {
-        Some(elevation::Relaunch::Task { show: true })
-    } else if !enabled && token.elevated {
-        Some(elevation::Relaunch::Normal)
-    } else {
-        None
-    };
-    let Some(how) = restart else { return Ok(json!({ "restarting": false })) };
-    // The UAC prompt can stay open for minutes, and the pen still starts sessions meanwhile:
-    // let one that began finish instead of cutting it off.
-    let client: &CoreClient = &core;
-    let idle = || async move { refuse_while_busy(client).await.is_ok() };
-    if !wait_for(idle, IDLE_WAIT, Duration::from_millis(500)).await {
-        return Ok(json!({ "restarting": false, "warning": "设置已更改；本段录音结束后请从托盘退出并重新打开点声" }));
-    }
-    match restart_into(&app, how) {
-        Ok(()) => Ok(json!({ "restarting": true })),
-        Err(error) => Ok(json!({ "restarting": false, "warning": format!("{error}；请从托盘退出点声后重新打开") })),
-    }
+    Err("没有找到已校验的更新或修复来源，管理员组件未更改".into())
 }
 
 fn main() {
+    protected::prepare_process();
     // `--elevation-task …` (elevated, from a UAC prompt) and `--relaunch …` are helper runs
     // for 兼容管理员权限窗口: they do their one job and exit, never becoming an instance.
     if let Some(code) = elevation::run_helper() {
         std::process::exit(code);
     }
-    // `--smoke-cleanup <pid>`: removes a finished smoke run's temp folder, then exits.
-    if let Some(code) = smoke::run_cleanup_helper() {
-        std::process::exit(code);
+    // The task never reaches Tauri, WebView, the tray or single-instance UI setup.
+    if std::env::args().any(|a| a == elevation::FROM_TASK) {
+        if let Err(error) = agent::run() { eprintln!("{error}"); std::process::exit(1); }
+        return;
     }
+    if std::env::args().any(|a| a == "--agent-stop") {
+        let result = agent_pipe::connect(Duration::from_secs(3)).and_then(|mut connection| {
+            connection.stop_only(env!("CARGO_PKG_VERSION"), &format!("uninstall-{}", std::process::id()))?;
+            if connection.peer.wait_exit(Duration::from_secs(55)) {Ok(())} else {Err("管理员核心仍在停止".into())}
+        });
+        std::process::exit(if result.is_ok() {0} else {1});
+    }
+    if let Some(code) = smoke::run_cleanup_helper() { std::process::exit(code); }
     let smoke = std::env::args().any(|a| a == "--smoke");
+    if let Err(error) = protected::runtime_mode(elevation::token().elevated, smoke) {
+        elevation::show_error("点声 · 界面自检", error);
+        std::process::exit(1);
+    }
+    // Started as administrator by hand: the interface reopens with the desktop's ordinary
+    // token. With no such token (UAC turned off, no Explorer) it runs as before, elevated with
+    // the user's own WebView2 profile, which the browser can write either way.
+    if elevation::token().elevated {
+        let launched = protected::source_root().map(|root| root.join("DotVoice.exe")).filter(|exe| exe.is_file())
+            .and_then(|exe| elevation::start_medium(&exe, &[elevation::NO_ELEVATE.into()]).ok());
+        if let Some(handle) = launched {
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(handle); }
+            return;
+        }
+    }
     let mut context = tauri::generate_context!();
     if smoke {
         // A native check must not hand over to the user's live voice instance.
@@ -528,14 +640,13 @@ fn main() {
         for window in &mut context.config_mut().app.windows {
             window.create = false;
         }
-    } else if !elevation::token().elevated && elevation::forward_to_running(&context.config().identifier) {
-        // DotVoice already runs (elevated, which the single-instance plugin cannot see from a
-        // non-elevated start): it brings its window up, and this start ends here.
-        std::process::exit(0);
     }
     start_hidden();
     let app = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| on_second_start(app)))
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if args.iter().any(|arg| arg == "--attach") { on_agent_attach(app); }
+            else { on_second_start(app); }
+        }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(OverlayState::default())
         .manage(appearance::AppearanceState::default())
@@ -544,6 +655,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             core_call,
             core_ready,
+            core_status,
             core_restart,
             overlay_show,
             overlay_hide,
@@ -561,32 +673,22 @@ fn main() {
             quit_app,
             elevation_status,
             elevation_set,
-            elevation_restart
+            elevation_restart,
+            elevation_refresh
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
             if smoke {
                 smoke::create_windows(&handle)?;
             }
-            if !smoke {
-                // 兼容管理员权限窗口 is on but this start is not elevated (a shortcut): hand
-                // over to the elevated logon task - no prompt - and leave before anything runs.
-                let args: Vec<String> = std::env::args().collect();
-                if let elevation::Startup::HandOver { show } =
-                    elevation::startup(elevation::token(), &args, elevation::query_task)
-                {
-                    if elevation::spawn_relauncher(elevation::Relaunch::Task { show }).is_ok() {
-                        std::process::exit(0);
-                    }
-                }
-            }
             stage::recover_cursor();
             let core = CoreClient::new(handle.clone(), smoke, on_core_event);
             app.manage(Arc::clone(&core));
-            // Elevated: a later non-elevated start must still be able to bring this window up.
-            elevation::accept_handover(&app.config().identifier);
             shortcut::init(&handle, smoke);
             tray::build(&handle)?;
+            if let Some(Ok(hwnd)) = app.get_webview_window("main").map(|window| window.hwnd()) {
+                winstyle::drop_system_menu(hwnd.0 as _);
+            }
             if let Some(window) = app.get_webview_window("overlay") {
                 overlay::prepare(&window);
                 overlay::place(&window, None, None);
@@ -597,12 +699,13 @@ fn main() {
             overlay::start_hit_test(handle.clone());
             overlay::start_placement_watch(handle.clone());
             stage::start_cursor_stream(handle.clone());
-            if let Err(error) = core.spawn() {
-                let _ = handle.emit("core://event", json!({ "event": "fatal", "data": error }));
-            } else if start_hidden() {
-                // The logon task starts in the tray; WebView2 never reports the page as hidden.
-                core.notify("set_visible", json!({ "visible": false }));
-            }
+            // A core that cannot start is reported (no page listens yet: again with every
+            // retry, and to a page that asks) and retried on a schedule (B44).
+            std::thread::spawn(move || {
+                if core.start().is_ok() && start_hidden() {
+                    core.notify("set_visible", json!({ "visible": false }));
+                }
+            });
             if smoke {
                 smoke::run(handle.clone());
             }
@@ -627,14 +730,28 @@ fn main() {
         })
         .on_page_load(|webview, payload| {
             let finished = payload.event() == tauri::webview::PageLoadEvent::Finished;
+            if finished {
+                let bit = match webview.label() { "main" => 1, "overlay" => 2, _ => 0 };
+                ELEVATION_PAGES.fetch_or(bit, Ordering::SeqCst);
+                if ELEVATION_PAGES.load(Ordering::SeqCst) == 3 {
+                    let notice = ELEVATION_NOTICE.lock().unwrap().take();
+                    if let Some(notice) = notice { elevation_warning(webview.app_handle(), &notice); }
+                }
+            }
             if first_page_load(webview.label(), finished, start_hidden(), &PAGE_SHOWN) {
                 if let Some(window) = webview.app_handle().get_webview_window("main") {
                     let _ = window.show();
                 }
             }
         })
-        .build(context)
-        .expect("failed to build DotVoice");
+        .build(context);
+    let app = match app {
+        Ok(app) => app,
+        Err(error) => {
+            elevation::show_error("点声 · 界面启动失败", &error.to_string());
+            std::process::exit(1);
+        }
+    };
     app.run(|app, event| {
         if let RunEvent::Exit = event {
             shortcut::exit(app);
@@ -656,13 +773,36 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        first_page_load, hotkey_problem, on_second_start, second_start, show_main, sync_hotkeys, wait_for, SecondStart,
+        first_page_load, hotkey_problem, on_second_start, second_start, show_main, sync_hotkeys, SecondStart,
     };
     use serde_json::json;
     use std::cell::RefCell;
     use std::sync::atomic::AtomicBool;
     use std::sync::Mutex;
-    use std::time::Duration;
+
+    #[test]
+    fn old_components_offer_migration_without_promising_an_administrator_interface() {
+        let text = super::elevation_offer_text(&json!({"source_version":"0.14.4","agent_capable":false}));
+        assert_eq!(text, "管理员组件需要更新到 0.14.4 才能用于管理员窗口。现在更新吗？\n\n会出现一次 Windows 管理员确认。选择“否”时，点声以普通权限运行。");
+    }
+
+    #[test]
+    fn a_declined_refresh_never_promises_the_old_components() {
+        let text = super::elevation_offer_text(&json!({"source_version":"0.14.6","agent_capable":true}));
+        assert!(text.starts_with("管理员组件可更新到版本 0.14.6。"));
+        assert!(text.contains("选择“否”时，点声以普通权限运行"), "a version mismatch leaves only the local core");
+        assert!(!text.contains("继续使用"));
+    }
+
+    #[test]
+    fn refresh_uses_reported_task_state_and_requires_a_verified_source() {
+        let mut copy = json!({"source_verified":true,"task":"ours","task_enabled":false,"agent_capable":false});
+        assert_eq!(super::elevation_refresh_op(&copy), Ok(crate::elevation::TaskOp::Create));
+        copy["agent_capable"] = json!(true);
+        assert_eq!(super::elevation_refresh_op(&copy), Ok(crate::elevation::TaskOp::Refresh));
+        copy["source_verified"] = json!(false);
+        assert!(super::elevation_refresh_op(&copy).is_err());
+    }
 
     #[test]
     fn a_hand_over_before_setup_managed_the_core_only_shows_the_window() {
@@ -683,27 +823,47 @@ mod tests {
         assert_eq!(second_start(Some(true), &AtomicBool::new(true)), SecondStart::Ignore);
     }
 
-    /// Registers through a fake OS: accelerators in `taken` fail; returns (cleared, attempts, errors).
-    fn sync(last: &Mutex<super::AppliedHotkeys>, prefs: &serde_json::Value, taken: &[&str]) -> (bool, Vec<String>, Vec<String>) {
-        let cleared = RefCell::new(false);
+    /// Registers through a fake OS: accelerators in `taken` fail; returns (unregistered, attempts, errors).
+    fn sync(last: &Mutex<super::AppliedHotkeys>, prefs: &serde_json::Value, taken: &[&str]) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let unregistered = RefCell::new(Vec::new());
         let attempts = RefCell::new(Vec::new());
-        let errors = sync_hotkeys(last, prefs, || *cleared.borrow_mut() = true, |_name, accelerator| {
+        let unregister = |accelerator: &str| unregistered.borrow_mut().push(accelerator.to_string());
+        let errors = sync_hotkeys(last, prefs, unregister, |_name, accelerator| {
             attempts.borrow_mut().push(accelerator.to_string());
             if taken.contains(&accelerator) { Err("HotKey already registered".into()) } else { Ok(()) }
         });
-        (cleared.into_inner(), attempts.into_inner(), errors.into_iter().map(|(accelerator, _)| accelerator).collect())
+        (unregistered.into_inner(), attempts.into_inner(), errors.into_iter().map(|(accelerator, _)| accelerator).collect())
     }
 
     #[test]
     fn an_unchanged_hotkey_map_is_not_registered_again() {
         let last = Mutex::new(None);
         let prefs = json!({ "hotkeys": { "toggle_mode": "Ctrl+Alt+M" }, "present": { "zoom": 2.0 } });
-        assert_eq!(sync(&last, &prefs, &[]), (true, vec!["Ctrl+Alt+M".into()], vec![]), "the first map is applied");
+        assert_eq!(sync(&last, &prefs, &[]), (vec![], vec!["Ctrl+Alt+M".into()], vec![]), "the first map is applied");
         // A zoom step or another setting re-sends the same map: no re-register, no repeated notice.
         let zoomed = json!({ "hotkeys": { "toggle_mode": "Ctrl+Alt+M" }, "present": { "zoom": 2.5 } });
-        assert_eq!(sync(&last, &zoomed, &[]), (false, vec![], vec![]));
-        assert_eq!(sync(&last, &json!({ "hotkeys": { "toggle_mode": "Ctrl+Alt+N" } }), &[]).1, ["Ctrl+Alt+N"]);
-        assert!(sync(&last, &json!({ "hotkeys": {} }), &[]).0, "clearing them applies too");
+        assert_eq!(sync(&last, &zoomed, &[]), (vec![], vec![], vec![]));
+        assert_eq!(
+            sync(&last, &json!({ "hotkeys": { "toggle_mode": "Ctrl+Alt+N" } }), &[]),
+            (vec!["Ctrl+Alt+M".into()], vec!["Ctrl+Alt+N".into()], vec![])
+        );
+        assert_eq!(sync(&last, &json!({ "hotkeys": {} }), &[]).0, ["Ctrl+Alt+N"], "clearing them applies too");
+    }
+
+    #[test]
+    fn a_changed_hotkey_map_unregisters_only_what_registered_one_at_a_time() {
+        // B43: never the plugin's unregister_all (it waits for the main thread holding its lock).
+        let last = Mutex::new(None);
+        let prefs = json!({ "hotkeys": { "toggle_mode": "Ctrl+Alt+M", "arm_toggle": "Ctrl+Alt+M", "quick_note": "Ctrl+Alt+N", "off": "" } });
+        let (unregistered, _, errors) = sync(&last, &prefs, &[]);
+        assert!(unregistered.is_empty(), "nothing was registered before");
+        assert!(errors.is_empty());
+        // Ctrl+Alt+M is held by toggle_mode now; arm_toggle's second claim on it fails.
+        let last = Mutex::new(Some((prefs.get("hotkeys").cloned(), vec![("arm_toggle".to_string(), "Ctrl+Alt+M".to_string())])));
+        let (mut unregistered, attempts, _) = sync(&last, &json!({ "hotkeys": { "toggle_mode": "Ctrl+Shift+M" } }), &[]);
+        unregistered.sort();
+        assert_eq!(unregistered, ["Ctrl+Alt+M", "Ctrl+Alt+N"], "each registered one once; not the failed claim, not the empty one");
+        assert_eq!(attempts, ["Ctrl+Shift+M"]);
     }
 
     #[test]
@@ -713,10 +873,14 @@ mod tests {
         let (_, _, errors) = sync(&last, &prefs, &["Ctrl+Alt+M"]);
         assert_eq!(errors, ["Ctrl+Alt+M"], "reported once");
         // Still held by the other program: retried, not reported again; the working one stays.
-        assert_eq!(sync(&last, &prefs, &["Ctrl+Alt+M"]), (false, vec!["Ctrl+Alt+M".into()], vec![]));
+        assert_eq!(sync(&last, &prefs, &["Ctrl+Alt+M"]), (vec![], vec!["Ctrl+Alt+M".into()], vec![]));
         // The other program closed: the next 'prefs' (or re-saving the same key) registers it.
-        assert_eq!(sync(&last, &prefs, &[]), (false, vec!["Ctrl+Alt+M".into()], vec![]));
-        assert_eq!(sync(&last, &prefs, &[]), (false, vec![], vec![]), "nothing left to retry");
+        assert_eq!(sync(&last, &prefs, &[]), (vec![], vec!["Ctrl+Alt+M".into()], vec![]));
+        assert_eq!(sync(&last, &prefs, &[]), (vec![], vec![], vec![]), "nothing left to retry");
+        // Registered after its retry: a later change unregisters it like the others.
+        let (mut unregistered, _, _) = sync(&last, &json!({ "hotkeys": {} }), &[]);
+        unregistered.sort();
+        assert_eq!(unregistered, ["Ctrl+Alt+M", "Ctrl+Alt+N"]);
     }
 
     #[test]
@@ -737,16 +901,28 @@ mod tests {
     }
 
     #[test]
-    fn a_restart_waits_for_a_session_that_began_during_the_uac_prompt() {
-        let mut asked = 0;
-        let idle = || {
-            asked += 1;
-            let done = asked >= 3;
-            async move { done }
-        };
-        assert!(tauri::async_runtime::block_on(wait_for(idle, Duration::from_secs(5), Duration::from_millis(1))));
-        assert_eq!(asked, 3, "asked again until the session ended");
-        let busy = || async { false };
-        assert!(!tauri::async_runtime::block_on(wait_for(busy, Duration::from_millis(30), Duration::from_millis(5))));
+    fn a_watch_that_stops_during_reenable_does_not_lose_the_new_watch() {
+        use super::{begin_elevation_watch, end_elevation_watch, Ordering};
+        let started = AtomicBool::new(true);
+        assert!(!begin_elevation_watch(true, &started), "enable arrived while the old watcher was stopping");
+        let restart = end_elevation_watch(&started, || {
+            assert!(!started.load(Ordering::SeqCst), "release ownership before checking again");
+            true
+        });
+        assert!(restart, "a concurrent reenable must be reconciled again");
+        assert!(begin_elevation_watch(restart, &started));
+        assert!(!begin_elevation_watch(true, &started));
     }
+
+    #[test]
+    fn unused_elevation_never_starts_its_watcher() {
+        use super::{begin_elevation_watch, Ordering};
+        let started = AtomicBool::new(false);
+        assert!(!begin_elevation_watch(false, &started));
+        assert!(!started.load(Ordering::SeqCst));
+        assert!(begin_elevation_watch(true, &started), "enabling later starts monitoring");
+        assert!(!begin_elevation_watch(true, &started), "only one watcher is created");
+    }
+
+
 }

@@ -5,7 +5,8 @@
    (blurred body + lensing rim, crossfaded in) → adaptive tint → mode light
    → content → specular rim that follows the pill. The backdrop is copied only
    while the card is invisible (before a reveal, and again just after a hide);
-   the card never waits more than ~2 frames for it.
+   the card never waits more than ~2 frames for it. Dragged meanwhile, the card
+   keeps that copy, shifted by the distance moved (never an opaque pill).
 
    Motion (Apple-style springs in duration/bounce terms): the card emerges
    from a small pill, morphs between chip / live / note (height trails width
@@ -13,9 +14,9 @@
    and the title rolls on switches, light travels around the rim, and
    "nothing heard"/errors shake gently. Reduced motion: short fades only. */
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { AnimatePresence, motion, MotionConfig, useAnimate } from 'motion/react';
+import { animate, AnimatePresence, motion, MotionConfig, useAnimate } from 'motion/react';
 import {
-  AppWindow, Copy, Crosshair, FlaskConical, Hand, Keyboard, Mic, MicOff, MousePointer2, NotebookPen, Pin, PinOff, Presentation,
+  AppWindow, Copy, Crosshair, FlaskConical, Hand, Hourglass, Keyboard, Lightbulb, Mic, MicOff, MousePointer2, NotebookPen, Pin, PinOff, Presentation,
   Search, ShieldAlert, Sun, TriangleAlert, Wind, X,
 } from 'lucide-react';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
@@ -24,12 +25,15 @@ import { call, inTauri, isMock, shell } from '../lib/bridge';
 import { blockedChip } from '../lib/elevation';
 import { clock, timer } from '../lib/format';
 import { handedTo } from '../lib/engine';
+import { installGlassPolicy, isGlassTheme } from '../lib/glassPolicy';
 import { levels, MODE_INFO, TOOL_INFO } from '../lib/store';
 import type { Mode, Snapshot, Tool } from '../lib/types';
-import { captureBackdrop, paintPreviewDesktop, sampleTone, type Tone } from './backdrop';
+import { captureBackdrop, glassTextures, material, paintPreviewDesktop, sampleTone, type Ink, type Tone } from './backdrop';
+import { createGlassRenderer, type GlassRenderer } from './glassGL';
+import { splitHint } from './copy';
 import { LiveWave } from './LiveWave';
-import { isBusy, shownText, type Model } from './machine';
-import { alignment, cardPosition } from './layout';
+import { isBusy, shownText, type Model, type Satellite } from './machine';
+import { alignment, cardPosition, glassPoint, movedSince } from './layout';
 import { useOverlayModel } from './useOverlayModel';
 
 const MODE_ICON: Record<Mode, typeof Mic> = { input: Keyboard, notes: NotebookPen, present: Presentation };
@@ -51,33 +55,72 @@ const SHOWN = { opacity: 1, filter: 'blur(0px)', transitionEnd: { filter: 'none'
 const FAST_CAPTURE_MS = 34;  // ~2 frames: wait this long for the backdrop, then show the fallback
 const LATE_CAPTURE_MS = 48;  // a capture landing later may contain the (fading-in) card: discard
 const STALE_MS = 8000;       // reuse a previous backdrop on quick re-entry only while fresh
+const BASE_LIGHT = -2 * Math.PI / 3;
 /* Live capsule widths: with words, and the narrower waveform-only pill it starts as when
    no trustworthy words are coming (it springs wider when they do). */
 const LIVE_W = 364, LIVE_WHISPER_W = 404, WAVE_W = 292, WAVE_WHISPER_W = 318;
+/* A PV60 microphone still opening says so in words (wider than the listening pill), and the
+   widest a live card grows with the pen's name and a deferred switch beside its title. */
+const WARM_W = 360, LIVE_MAX_W = 460;
 const sleep = (ms: number) => new Promise<null>((done) => setTimeout(() => done(null), ms));
 
-type Glass = { image: HTMLCanvasElement; id: number; at: number };
+/* origin: where the window was (physical px) when its desktop was copied; null: not known. */
+type Glass = { image: HTMLCanvasElement; id: number; at: number; origin: Point | null };
+type Point = { x: number; y: number };
 let glassSeq = 0;
 
-function Elapsed({ since }: { since: number | null }) {
+/* A copy of the desktop behind the window, and where the window was: a later move (a drag) shifts
+   the copy by the distance moved instead of dropping the glass (B12). */
+async function copyDesktop(): Promise<{ image: HTMLCanvasElement; origin: Point | null } | null> {
+  const origin = inTauri ? getCurrentWindow().outerPosition().then(({ x, y }) => ({ x, y }), () => null) : Promise.resolve(null);
+  const [image, at] = await Promise.all([captureBackdrop(), origin]);
+  return image ? { image, origin: at } : null;
+}
+
+/* Recording time. `until`: the recording has stopped (or its stop was pressed): the number
+   freezes there and no interval runs. */
+function Elapsed({ since, until }: { since: number | null; until?: number | null }) {
   const [, tick] = useState(0);
   useEffect(() => {
-    if (since == null) return;
+    if (since == null || until != null) return;
     const t = window.setInterval(() => tick((n) => n + 1), 500);
     return () => clearInterval(t);
-  }, [since]);
-  return <span className="num">{since == null ? '0:00' : timer(Date.now() - since)}</span>;
+  }, [since, until]);
+  return <span className="num">{since == null ? '0:00' : timer((until ?? Date.now()) - since)}</span>;
+}
+
+/* The pen's name beside the title, once two or more pens are online (who is talking). */
+function liveOwner(model: Model) {
+  return model.pens >= 2 && model.ownerLabel && !model.done ? model.ownerLabel : '';
+}
+function livePending(model: Model) {
+  return model.pending && !model.done ? `→ ${MODE_INFO[model.pending].label}` : '';
 }
 
 /* Chip copy, shared by the view and the width measurement. `detail`: a second hint line
-   (the administrator-window chips say what happened and where to change it). */
-interface ChipCopy { icon: ReactNode; iconKey: string; title: string; hint: string; detail?: string; tone?: string; fill: string }
+   (the administrator-window chips say what happened and where to change it; a long engine
+   message keeps its outcome on a line of its own). `count`: the same press repeated (×N). */
+interface ChipCopy { icon: ReactNode; iconKey: string; title: string; hint: string; detail?: string; tone?: string; fill: string; count?: number }
 function chipCopy(model: Model): ChipCopy {
   const copy = chipText(model);
   return { ...copy, fill: copy.tone ?? `var(--${model.chip!.mode})` };
 }
 function chipText(model: Model): Omit<ChipCopy, 'fill'> {
   const chip = model.chip!;
+  if (chip.kind === 'wait') {
+    return { icon: <Hourglass size={18} strokeWidth={2.2} />, iconKey: 'wait', title: chip.title || '请稍候', ...splitHint(chip.text, hintWidth),
+      tone: 'var(--lg-muted-orb)', count: chip.count };
+  }
+  if (chip.kind === 'latch') {
+    return { icon: <Lightbulb size={18} strokeWidth={2.2} />, iconKey: 'latch', title: chip.title || 'BS-OH085 笔灯还亮着',
+      ...splitHint(chip.text || '按一下 ⑥ 熄灭', hintWidth), tone: 'var(--warn)' };
+  }
+  if (chip.kind === 'latch_off') {
+    // The pen only reported its microphone off (75 / 7b): nothing is said about its light. No hint
+    // from the core while voice is not ready (another pen records, paused): the title alone.
+    return { icon: <MicOff size={18} strokeWidth={2.2} />, iconKey: 'latch_off', title: chip.title || 'BS-OH085 笔麦已关闭',
+      ...splitHint(chip.text, hintWidth), tone: 'var(--lg-muted-orb)' };
+  }
   if (chip.kind === 'saved') return { icon: <DrawCheck />, iconKey: 'saved', title: '已保存', hint: '在笔记页查看、打标签', tone: 'var(--ok)' };
   if (chip.kind === 'drag' || chip.kind === 'drop') {
     const held = chip.kind === 'drag';
@@ -95,8 +138,8 @@ function chipText(model: Model): Omit<ChipCopy, 'fill'> {
     };
   }
   if (chip.kind === 'unsaved') return { icon: <TriangleAlert size={18} strokeWidth={2.2} />, iconKey: 'unsaved', title: '笔记未能保存', hint: '请在主窗口复制本次文字', tone: 'var(--bad)' };
-  if (chip.kind === 'error') return { icon: <TriangleAlert size={18} strokeWidth={2.2} />, iconKey: 'error', title: '连接异常', hint: chip.text, tone: 'var(--bad)' };
-  if (chip.kind === 'failed') return { icon: <TriangleAlert size={18} strokeWidth={2.2} />, iconKey: 'failed', title: '这段没有识别成功', hint: chip.text, tone: 'var(--bad)' };
+  if (chip.kind === 'error') return { icon: <TriangleAlert size={18} strokeWidth={2.2} />, iconKey: 'error', title: '连接异常', ...splitHint(chip.text, hintWidth), tone: 'var(--bad)' };
+  if (chip.kind === 'failed') return { icon: <TriangleAlert size={18} strokeWidth={2.2} />, iconKey: 'failed', title: '这段没有识别成功', ...splitHint(chip.text, hintWidth), tone: 'var(--bad)' };
   if (chip.kind === 'test') {
     return { icon: <FlaskConical size={18} strokeWidth={2.2} />, iconKey: 'test', title: '试说完成', hint: '配置向导的试说：文字只显示在向导里，没有输入', tone: 'var(--lg-muted-orb)' };
   }
@@ -121,27 +164,36 @@ function chipText(model: Model): Omit<ChipCopy, 'fill'> {
 
 /* The chip hugs its words, like the island hugs its content. (Canvas font
    shorthand only takes standard weights, so 600/400 stand in for 650/450.) */
-let measurer: { ctx: CanvasRenderingContext2D; title: string; hint: string } | null = null;
-function chipWidth(copy: Pick<ChipCopy, 'title' | 'hint' | 'detail'>) {
+let measurer: { ctx: CanvasRenderingContext2D; title: string; hint: string; tag: string } | null = null;
+function measure(text: string, font: 'title' | 'hint' | 'tag') {
   if (!measurer) {
     const ctx = document.createElement('canvas').getContext('2d');
-    if (!ctx) return 260;
+    if (!ctx) return text.length * 12;
     const css = getComputedStyle(document.documentElement);
-    measurer = { ctx, title: `600 15px ${css.getPropertyValue('--font-display').trim() || 'Segoe UI'}`, hint: `400 11.5px ${css.getPropertyValue('--font').trim() || 'Segoe UI'}` };
+    const body = css.getPropertyValue('--font').trim() || 'Segoe UI';
+    measurer = { ctx, title: `600 15px ${css.getPropertyValue('--font-display').trim() || 'Segoe UI'}`, hint: `400 11.5px ${body}`, tag: `600 11px ${body}` };
   }
-  const { ctx } = measurer;
-  ctx.font = measurer.title;
-  const title = ctx.measureText(copy.title).width;
-  ctx.font = measurer.hint;
-  const hint = Math.max(ctx.measureText(copy.hint).width, copy.detail ? ctx.measureText(copy.detail).width : 0) * 1.01;
-  // The two-line administrator chips may be wider: their whole sentence must be readable.
+  measurer.ctx.font = measurer[font];
+  return measurer.ctx.measureText(text).width;
+}
+const hintWidth = (text: string) => measure(text, 'hint') * 1.01;
+/** A small tag beside the live title (pen name, deferred switch): text, padding and the gap. */
+const tagWidth = (text: string) => (text ? Math.ceil(measure(text, 'tag')) + 16 + 6 : 0);
+function chipWidth(copy: Pick<ChipCopy, 'title' | 'hint' | 'detail' | 'count'>) {
+  const title = measure(copy.title, 'title') + (copy.count && copy.count > 1 ? tagWidth(`×${copy.count}`) : 0);
+  const hint = Math.max(hintWidth(copy.hint), copy.detail ? hintWidth(copy.detail) : 0);
+  // The two-line chips may be wider: their whole sentence must be readable.
   return Math.round(Math.min(copy.detail ? 432 : 356, Math.max(212, 10 + 38 + 12 + Math.max(title, hint) + 24 + 6)));
 }
 
 export function Overlay() {
   const [reduced, setReduced] = useState(false);
+  const [themeInk, setThemeInk] = useState<Ink>('light');
+  const [glReady, setGlReady] = useState(false);
   const [noteHeight, setNoteHeight] = useState(184);
   const [glass, setGlass] = useState<Glass | null>(null);
+  // The window's latest position (physical px) from its moves; null before any.
+  const [position, setPosition] = useState<Point | null>(null);
   const [revealed, setRevealed] = useState(false);
   const exiting = useRef(false);
   const showing = useRef(0); // bumps on every hide: late async work from an older showing is ignored
@@ -151,6 +203,13 @@ export function Overlay() {
   const noteBody = useRef<HTMLDivElement>(null);
   const [squash, animateSquash] = useAnimate();
   const appearance = useRef<Snapshot['prefs'] | null>(null);
+  const stopGlassPolicy = useRef<(() => void) | null>(null);
+  const renderer = useRef<GlassRenderer | null>(null);
+  const glCanvas = useRef<HTMLCanvasElement | null>(null);
+  const lens = useRef(0), angle = useRef(BASE_LIGHT), radius = useRef(17);
+  const previousInk = useRef<Ink>('light');
+  const drawGlass = useRef<() => void>(() => {});
+  const geometry = useRef({ w: 64, h: 34, x: 0, y: 0, vw: innerWidth, vh: innerHeight });
 
   const applyAppearance = useCallback((prefs: Snapshot['prefs']) => {
     appearance.current = prefs;
@@ -160,10 +219,36 @@ export function Overlay() {
     root.classList.toggle('reduced', still);
     if (prefs.appearance.theme === 'system') delete root.dataset.theme;
     else root.dataset.theme = prefs.appearance.theme;
+    stopGlassPolicy.current?.();
+    stopGlassPolicy.current = installGlassPolicy(prefs.appearance);
+    setThemeInk(prefs.appearance.theme === 'light' || prefs.appearance.theme === 'glass-light' || (prefs.appearance.theme === 'system' && !matchMedia('(prefers-color-scheme: dark)').matches) ? 'dark' : 'light');
     if (isMock) {
       const dark = prefs.appearance.theme === 'glass' || prefs.appearance.theme === 'dark' || (prefs.appearance.theme === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
       paintPreviewDesktop(dark);
     }
+  }, []);
+  useEffect(() => () => stopGlassPolicy.current?.(), []);
+  // Initialise while the overlay is transparent, before its first card is shown.
+  useLayoutEffect(() => {
+    const root = document.documentElement;
+    const sync = () => {
+      if (root.classList.contains('lg') && !renderer.current) {
+        const canvas = document.createElement('canvas');
+        renderer.current = createGlassRenderer(canvas, setGlReady);
+        if (renderer.current) {
+          glCanvas.current = canvas;
+          if (glassRef.current) renderer.current.setSource(glassRef.current.image);
+          card.current?.prepend(canvas);
+          drawGlass.current();
+        }
+      } else if (!root.classList.contains('lg') && renderer.current) {
+        renderer.current.destroy(); renderer.current = null; glCanvas.current = null; setGlReady(false);
+      }
+    };
+    sync();
+    const observer = new MutationObserver(sync);
+    observer.observe(root, { attributes: true, attributeFilter: ['class'] });
+    return () => { observer.disconnect(); renderer.current?.destroy(); renderer.current = null; };
   }, []);
   // MotionConfig gets an explicit always/never: follow the system setting while running.
   useEffect(() => {
@@ -177,28 +262,37 @@ export function Overlay() {
   const align = alignment(anchor);
   const currentAnchor = useRef(anchor);
   currentAnchor.current = anchor;
-  const syncGlass = useRef<() => void>(() => {});
+  const syncGlass = useRef<(size?: { w?: number; h?: number }) => void>(() => {});
+  // Dragged since the desktop was copied: the copy shifts by the distance (CSS px), the glass stays.
+  const moved = useMemo(() => movedSince(glass?.origin, position, devicePixelRatio), [glass, position]);
+  const movedRef = useRef(moved);
+  movedRef.current = moved;
 
-  // The copied desktop stays aligned while the card springs, at every anchor.
+  // The copied desktop stays aligned while the card springs, at every anchor, and after a drag.
   const attachCard = useCallback((el: HTMLDivElement | null) => {
     card.current = el;
     if (!el) return;
-    const sync = () => {
-      const w = el.offsetWidth, h = el.offsetHeight;
-      const point = cardPosition(currentAnchor.current, w, h, document.documentElement.clientWidth, document.documentElement.clientHeight);
+    if (glCanvas.current) el.prepend(glCanvas.current);
+    const sync = (size?: { w?: number; h?: number }) => {
+      const w = size?.w ?? el.offsetWidth, h = size?.h ?? el.offsetHeight;
+      const view = { w: document.documentElement.clientWidth, h: document.documentElement.clientHeight };
+      const point = glassPoint(cardPosition(currentAnchor.current, w, h, view.w, view.h), movedRef.current, { w, h }, view);
       el.style.setProperty('--bx', String(point.x));
       el.style.setProperty('--by', String(point.y));
       el.style.setProperty('--cw', String(w));
       el.style.setProperty('--ch', String(h));
+      geometry.current = { w, h, x: point.x, y: point.y, vw: view.w, vh: view.h };
+      drawGlass.current();
     };
     syncGlass.current = sync;
     sync();
-    const observer = new ResizeObserver(sync);
+    const observer = new ResizeObserver(() => sync());
     observer.observe(el);
-    window.addEventListener('resize', sync);
-    return () => { observer.disconnect(); window.removeEventListener('resize', sync); card.current = null; syncGlass.current = () => {}; };
+    const resize = () => sync();
+    window.addEventListener('resize', resize);
+    return () => { observer.disconnect(); window.removeEventListener('resize', resize); card.current = null; syncGlass.current = () => {}; };
   }, []);
-  useLayoutEffect(() => { syncGlass.current(); }, [anchor]);
+  useLayoutEffect(() => { syncGlass.current(); }, [anchor, moved]);
 
   // Warm the CJK fonts once at load (canvas measure + DOM text), so the very first
   // reveal never stalls on font loading.
@@ -233,12 +327,12 @@ export function Overlay() {
       return;
     }
     let shownAt = 0;
-    const accept = (image: HTMLCanvasElement | null) => {
-      if (!image || token !== showing.current) return;
+    const accept = (copy: Awaited<ReturnType<typeof copyDesktop>>) => {
+      if (!copy || token !== showing.current) return;
       if (shownAt && performance.now() - shownAt > LATE_CAPTURE_MS) return;
-      setGlass({ image, id: ++glassSeq, at: performance.now() });
+      setGlass({ ...copy, id: ++glassSeq, at: performance.now() });
     };
-    const capture = captureBackdrop();
+    const capture = copyDesktop();
     Promise.race([capture, sleep(FAST_CAPTURE_MS)]).then((quick) => {
       if (token !== showing.current) return;
       if (quick) accept(quick);
@@ -261,8 +355,8 @@ export function Overlay() {
     const token = showing.current;
     window.setTimeout(() => {
       if (token !== showing.current || exiting.current) return;
-      captureBackdrop().then((image) => {
-        if (image && token === showing.current) setGlass({ image, id: ++glassSeq, at: performance.now() });
+      copyDesktop().then((copy) => {
+        if (copy && token === showing.current) setGlass({ ...copy, id: ++glassSeq, at: performance.now() });
       });
     }, 60);
   };
@@ -299,22 +393,33 @@ export function Overlay() {
     let cancelled = false;
     const stops: (() => void)[] = [];
     const register = (stop: () => void) => { if (cancelled) stop(); else stops.push(stop); };
-    // Native drag-end handles persistence. Automatic moves/DPI changes only
-    // invalidate the copied desktop pixels, never become a saved manual position.
-    getCurrentWindow().onMoved(() => setGlass(null)).then(register);
+    // Native drag-end handles persistence; moves never become a saved position here. A move (a
+    // drag, an automatic one) keeps the glass: the copy shifts with the distance moved (the desktop
+    // behind did not move) until the card hides and the desktop is copied afresh (B12). Only a copy
+    // without its window position, or a DPI change, drops it to the frosted fallback.
+    getCurrentWindow().onMoved(({ payload }) => {
+      setPosition({ x: payload.x, y: payload.y });
+      if (glassRef.current && !glassRef.current.origin) setGlass(null);
+    }).then(register);
     getCurrentWindow().onScaleChanged(() => setGlass(null)).then(register);
     return () => { cancelled = true; stops.forEach((stop) => stop()); };
   }, []);
 
   const mode: Mode = model.view === 'chip' ? model.chip!.mode : model.view === 'note' ? 'notes' : model.view === 'live' ? model.sessionMode : model.mode;
-  const listeningNote = model.view === 'note' && model.phase === 'recording' && !model.done;
+  // A PV60 microphone that is still opening is not listening yet: no tint, no voice line, no timer.
+  const warming = model.phase === 'recording' && !model.done && (model.mic === 'warming' || model.mic === 'slow');
+  const listeningNote = model.view === 'note' && model.phase === 'recording' && !model.done && !warming;
   const copy = model.view === 'chip' ? chipCopy(model) : null;
   const waveOnly = model.view === 'live' && !model.done && !shownText(model);
+  const tags = model.view === 'live' ? tagWidth(liveOwner(model)) + tagWidth(livePending(model)) : 0;
+  const liveW = (waveOnly ? (warming ? WARM_W : model.whisper ? WAVE_WHISPER_W : WAVE_W) : model.whisper ? LIVE_WHISPER_W : LIVE_W) + tags;
   const target = model.view === 'note' ? { w: 412, h: noteHeight, r: 26 }
-    : model.view === 'live' ? { w: waveOnly ? (model.whisper ? WAVE_WHISPER_W : WAVE_W) : (model.whisper ? LIVE_WHISPER_W : LIVE_W), h: 54, r: 27 }
+    : model.view === 'live' ? { w: Math.min(LIVE_MAX_W, liveW), h: 54, r: 27 }
       : { w: copy ? chipWidth(copy) : 252, h: copy?.detail ? 74 : 58, r: copy?.detail ? 26 : 29 };
   const contentKey = model.view === 'chip' ? 'chip' : model.view;
-  const pulseKey = `${model.view}-${model.chip?.kind}-${model.chip?.mode}-${model.tool}-${model.done}`;
+  // A repeated refusal (×N) taps the chip again.
+  const pulseKey = `${model.view}-${model.chip?.kind}-${model.chip?.mode}-${model.tool}-${model.done}-${model.chip?.count ?? ''}`;
+  const below = align.y !== 1;  // the pill sits under a card at the top or centre, above one at the bottom
 
   // Shape springs: height trails width while growing and leads it while shrinking,
   // so the card never passes through a tall, thin silhouette.
@@ -330,10 +435,39 @@ export function Overlay() {
       borderRadius: growing ? { ...SHAPE_SOFT, delay: .05 } : SHAPE_SOFT,
     };
 
-  // Adaptive material: how bright and how busy the scene under the card is.
+  // Adaptive material: how bright and how busy the scene under the card is (where it now samples).
   const tone = useMemo<Tone | null>(() => glass
-    ? sampleTone(glass.image, { ...cardPosition(anchor, target.w, target.h, innerWidth, innerHeight), w: target.w, h: target.h })
-    : null, [glass, target.w, target.h, anchor]);
+    ? sampleTone(glassTextures(glass.image).soft, { ...glassPoint(cardPosition(anchor, target.w, target.h, innerWidth, innerHeight), moved, target, { w: innerWidth, h: innerHeight }),
+      w: target.w, h: target.h })
+    : null, [glass, target.w, target.h, anchor, moved]);
+  const adaptive = useMemo(() => material(tone ?? { mean: .5, p10: 0, p90: 1, busy: .3 }, model.view !== 'note',
+    listeningNote ? 'light' : themeInk, previousInk.current), [tone, model.view, listeningNote, themeInk]);
+  previousInk.current = adaptive.ink;
+  drawGlass.current = () => {
+    if (!card.current || !glassRef.current) return;
+    const g = geometry.current;
+    renderer.current?.draw({ width: g.w, height: g.h, radius: radius.current, origin: { x: g.x, y: g.y }, view: { w: g.vw, h: g.vh },
+      lens: lens.current, angle: angle.current, material: adaptive });
+  };
+  useLayoutEffect(() => {
+    if (glass) renderer.current?.setSource(glass.image);
+    drawGlass.current();
+  }, [glass, adaptive, glReady]);
+  useEffect(() => {
+    if (!reduced) window.dispatchEvent(new CustomEvent('lg-activity', { detail: revealed && !hidden ? 1100 : 350 }));
+  }, [pulseKey, target.w, target.h, revealed, hidden, reduced]);
+  useEffect(() => {
+    if (reduced) { lens.current = 1; drawGlass.current(); return; }
+    const control = animate(lens.current, revealed && !hidden ? 1 : 0, { ...(revealed && !hidden ? SHAPE : { duration: .2, ease: EASE }),
+      onUpdate: value => { lens.current = value; drawGlass.current(); } });
+    return () => control.stop();
+  }, [revealed, hidden, reduced]);
+  useEffect(() => {
+    if (reduced || !revealed || hidden) { angle.current = BASE_LIGHT; drawGlass.current(); return; }
+    const control = animate(BASE_LIGHT, BASE_LIGHT + Math.PI * 2, { duration: 1, ease: EASE,
+      onUpdate: value => { angle.current = value; drawGlass.current(); } });
+    return () => control.stop();
+  }, [pulseKey, revealed, hidden, reduced]);
 
   // Feedback on every change while visible: a soft squash on switches, a
   // gentle shake for "nothing heard"/errors, a small lift for success.
@@ -346,6 +480,9 @@ export function Overlay() {
     const kind = model.chip?.kind;
     if (model.view === 'chip' && (kind === 'empty' || kind === 'error' || kind === 'failed' || kind === 'unsaved' || kind === 'elevated' || kind === 'kept')) {
       animateSquash(squash.current, { x: [0, -7, 6, -3.5, 1.5, 0] }, { duration: .5, ease: 'easeOut' });
+    } else if (model.view === 'chip' && (kind === 'wait' || kind === 'latch' || kind === 'latch_off')) {
+      // "Not now" is no error: a light tap, never the shake.
+      animateSquash(squash.current, { scale: [1, .98, 1] }, { duration: .32, ease: 'easeOut' });
     } else if (kind === 'saved' || (model.view === 'live' && model.done)) {
       animateSquash(squash.current, { scale: [1, 1.035, .995, 1] }, { duration: .5, ease: 'easeOut' });
     } else if (sameView) {
@@ -358,10 +495,17 @@ export function Overlay() {
     const r = e.currentTarget.getBoundingClientRect();
     e.currentTarget.style.setProperty('--px', `${e.clientX - r.left}px`);
     e.currentTarget.style.setProperty('--py', `${e.clientY - r.top}px`);
+    if (!reduced) {
+      angle.current = Math.atan2(e.clientY - r.top - r.height / 2, e.clientX - r.left - r.width / 2);
+      drawGlass.current();
+      window.dispatchEvent(new CustomEvent('lg-activity', { detail: 100 }));
+    }
   };
 
   const materialStyle = {
-    ...(tone ? { '--bg-l': tone.light.toFixed(3), '--bg-busy': tone.busy.toFixed(3) } : {}),
+    ...(tone ? { '--bg-l': tone.mean.toFixed(3), '--bg-busy': tone.busy.toFixed(3) } : {}),
+    '--lg-tint-alpha': adaptive.tint[3],
+    ...(isGlassTheme(document.documentElement.dataset.theme) ? { '--tint': `rgb(${adaptive.tint.slice(0, 3).map(v => Math.round(v * 255)).join(' ')} / ${adaptive.tint[3]})` } : {}),
     ...(copy?.tone ? { '--tone': copy.tone } : model.view === 'live' && model.done ? { '--tone': 'var(--ok)' } : {}),
   } as React.CSSProperties;
 
@@ -376,13 +520,15 @@ export function Overlay() {
           alignItems: align.y === 0 ? 'flex-start' : align.y === 1 ? 'flex-end' : 'center' }}>
         <AnimatePresence onExitComplete={refreshWhileHidden}>
           {revealed && !hidden && (
-            <motion.div key="presence" style={{ transformOrigin: `${align.x * 100}% ${align.y * 100}%` }}
-              initial={{ opacity: 0, y: -8, scale: .92 }}
+            <motion.div key="presence" className="relative" style={{ transformOrigin: `${align.x * 100}% ${align.y * 100}%` }}
+              initial={reduced ? { opacity: 0 } : { opacity: 0, y: -8, scale: .92 }}
               animate={{ opacity: 1, y: 0, scale: 1, transition: reduced ? QUICK : { ...SHAPE, opacity: { duration: .2, ease: [.4, 0, .6, 1] } } }}
-              exit={{ opacity: 0, y: -6, scale: .9, transition: reduced ? QUICK : { duration: .26, ease: EASE, delay: .08 } }}>
+              exit={reduced ? { opacity: 0, transition: QUICK } : { opacity: 0, y: -6, scale: .9, transition: { duration: .26, ease: EASE, delay: .08 } }}>
               <div ref={squash} style={{ transformOrigin: '50% 45%' }}>
                 <motion.div ref={attachCard} role="status" aria-live="polite"
-                  className={`capsule view-${model.view} mode-${mode} ${listeningNote ? 'tinted' : ''} ${glass ? 'has-backdrop' : ''}`}
+                  className={`capsule view-${model.view} mode-${mode} ${listeningNote ? 'tinted' : ''} ${glass ? 'has-backdrop' : ''} ${glReady && glass ? 'gl' : ''}`}
+                  data-ink={isGlassTheme(document.documentElement.dataset.theme) ? adaptive.ink : undefined}
+                  data-backdrop-width={glass?.image.width}
                   style={materialStyle}
                   onPointerDown={model.view !== 'note' && inTauri ? (event) => { if (event.button === 0) void getCurrentWindow().startDragging().catch(console.error); } : undefined}
                   onPointerMove={model.view === 'note' ? light : undefined}
@@ -390,6 +536,10 @@ export function Overlay() {
                   animate={{ width: target.w, height: target.h, borderRadius: target.r }}
                   exit={{ width: 72, height: 34, borderRadius: 17, transition: reduced ? QUICK : { duration: .32, ease: EASE } }}
                   transition={shape}
+                  onUpdate={(value) => {
+                    if (value.borderRadius != null) radius.current = parseFloat(String(value.borderRadius));
+                    syncGlass.current({ w: typeof value.width === 'number' ? value.width : undefined, h: typeof value.height === 'number' ? value.height : undefined });
+                  }}
                   onAnimationComplete={() => reportRef.current()}>
                   <GlassLayers glass={glass} thick={model.view === 'note'} />
                   <div className="lg-tint" />
@@ -422,6 +572,13 @@ export function Overlay() {
                   <div key={reduced ? 'still' : pulseKey} className={`lg-spec ${reduced ? '' : 'sweep'}`} />
                 </motion.div>
               </div>
+              {/* A refused press while someone records: a small pill drips out of the card's edge
+                  and goes back in; the card itself never changes for it. No click region. */}
+              <AnimatePresence>
+                {model.satellite && (model.view === 'live' || model.view === 'note') && (
+                  <SatellitePill key="satellite" pill={model.satellite} below={below} x={align.x} reduced={reduced} />
+                )}
+              </AnimatePresence>
             </motion.div>
           )}
         </AnimatePresence>
@@ -448,38 +605,15 @@ function GlassLayers({ glass, thick }: { glass: Glass | null; thick: boolean }) 
   );
 }
 
-/* The material's blur/saturation is baked into the pixels once per copy (the
-   CSS filter would be re-rasterised on every frame of a size spring); the
-   canvas then only moves, by transform, on the compositor. Larger cards are a
-   thicker material (Liquid Glass: deeper blur, more tint), so the note re-bakes
-   its body when it grows out of a chip. */
+/* The CSS fallback shares the same cached, edge-clamped textures as WebGL. */
 function GlassImage({ image, kind, thick }: { image: HTMLCanvasElement; kind: 'lens' | 'base'; thick: boolean }) {
   const ref = useRef<HTMLCanvasElement>(null);
   useLayoutEffect(() => {
     const c = ref.current;
     if (!c) return;
-    const pad = 16;
-    const { width: w, height: h } = image;
-    // Clamp the edges so the blur never pulls in transparency.
-    const src = document.createElement('canvas');
-    src.width = w + pad * 2;
-    src.height = h + pad * 2;
-    const s = src.getContext('2d')!;
-    s.drawImage(image, pad, pad);
-    s.drawImage(image, 0, 0, w, 1, pad, 0, w, pad);
-    s.drawImage(image, 0, h - 1, w, 1, pad, h + pad, w, pad);
-    s.drawImage(src, pad, 0, 1, h + pad * 2, 0, 0, pad, h + pad * 2);
-    s.drawImage(src, w + pad - 1, 0, 1, h + pad * 2, w + pad, 0, pad, h + pad * 2);
-    const perCss = w / document.documentElement.clientWidth; // canvas px per CSS px
-    const filter = getComputedStyle(c).getPropertyValue(kind === 'lens' ? '--lens-filter' : thick ? '--body-filter-thick' : '--body-filter').trim() || 'none';
-    c.width = src.width;
-    c.height = src.height;
-    const g = c.getContext('2d')!;
-    g.filter = filter.replace(/blur\(([\d.]+)px\)/g, (_, n) => `blur(${(Number(n) * perCss).toFixed(2)}px)`);
-    g.drawImage(src, 0, 0);
-    g.filter = 'none';
-    c.style.setProperty('--pad-x', String((pad / w) * innerWidth));
-    c.style.setProperty('--pad-y', String((pad / h) * innerHeight));
+    const images = glassTextures(image), source = kind === 'lens' ? images.sharp : thick ? images.thick : images.soft;
+    c.width = source.width; c.height = source.height;
+    c.getContext('2d')!.drawImage(source, 0, 0);
   }, [image, kind, thick]);
   return <canvas ref={ref} className={`lg-img lg-${kind}`} />;
 }
@@ -499,16 +633,19 @@ function OrbFill({ fill }: { fill: string }) {
   );
 }
 
-function Orb({ fill, children, pulse, ping }: { fill: string; children: ReactNode; pulse?: boolean; ping?: boolean }) {
+function Orb({ fill, children, pulse, ping, reduced }: { fill: string; children: ReactNode; pulse?: boolean; ping?: boolean; reduced?: boolean }) {
   const ring = useRef<HTMLSpanElement>(null);
   // Every colour change is a new drop on top, also back to a colour that is still
   // fading out underneath (quick A → B → A switches), so the newest colour always wins.
   const [ink, setInk] = useState({ fill, drop: 0 });
   if (ink.fill !== fill) setInk({ fill, drop: ink.drop + 1 });
+  // The halo breathes with the voice; under reduced motion it stays a still halo (no 10 Hz
+  // jumps, not even of its opacity), also when the setting changes mid-recording.
   useEffect(() => {
-    if (!pulse) return;
+    const clear = () => { if (ring.current) { ring.current.style.transform = ''; ring.current.style.opacity = ''; } };
+    if (!pulse || reduced) { clear(); return; }
     let reference = .03;
-    return levels.subscribe((level) => {
+    const stop = levels.subscribe((level) => {
       reference = Math.max(.02, reference * .985, level);
       const v = Math.sqrt(Math.min(1, level / reference));
       if (ring.current) {
@@ -516,7 +653,8 @@ function Orb({ fill, children, pulse, ping }: { fill: string; children: ReactNod
         ring.current.style.opacity = String(.14 + v * .4);
       }
     });
-  }, [pulse]);
+    return () => { stop(); clear(); };
+  }, [pulse, reduced]);
   return (
     <span className="orb" style={{ '--tone': fill } as React.CSSProperties}>
       <span className="orb-fills"><AnimatePresence initial={false}><OrbFill key={ink.drop} fill={fill} /></AnimatePresence></span>
@@ -544,6 +682,32 @@ function WhisperTag() {
   );
 }
 
+/* The pill beside someone's session card (Dynamic Island's detached minimal style): it drips out
+   of the card's edge as a small round drop, opens into a pill and goes back in. Reduced motion:
+   a fade only. Repeats of the same press count up (×N). Beside a pinned note it also says that a
+   Baseus light is still on. */
+function SatellitePill({ pill, below, x, reduced }: { pill: Satellite; below: boolean; x: number; reduced: boolean }) {
+  const dir = below ? -1 : 1;  // towards the card
+  const centred = x !== 0 && x !== 1;
+  const Icon = pill.kind === 'off' ? MicOff : pill.kind === 'latch' ? Lightbulb : Hourglass;
+  return (
+    <motion.div className="satellite" role="status" aria-live="polite" data-satellite={pill.kind} data-latched={pill.latched || undefined}
+      style={{ top: below ? 'calc(100% + 8px)' : undefined, bottom: below ? undefined : 'calc(100% + 8px)',
+        left: x === 0 ? 0 : centred ? '50%' : undefined, right: x === 1 ? 0 : undefined, x: centred ? '-50%' : 0,
+        transformOrigin: `${x * 100}% ${below ? 0 : 100}%` }}
+      initial={reduced ? { opacity: 0 } : { opacity: 0, scale: .3, y: dir * 18 }}
+      animate={{ opacity: 1, scale: 1, y: 0, transition: reduced ? QUICK : { ...POP, opacity: { duration: .16 } } }}
+      exit={reduced ? { opacity: 0, transition: QUICK } : { opacity: 0, scale: .35, y: dir * 14, transition: { duration: .24, ease: EASE } }}>
+      <span className="sat-orb"><Icon size={14} strokeWidth={2.3} /></span>
+      <span className="min-w-0">
+        <span className="sat-title"><span className="truncate">{pill.title}</span>
+          {pill.count > 1 && <span className="lg-count num" data-count={pill.count}>×{pill.count}</span>}</span>
+        {pill.hint && <span className="sat-hint">{pill.hint}</span>}
+      </span>
+    </motion.div>
+  );
+}
+
 function ChipView({ copy }: { copy: ChipCopy }) {
   const ping = copy.iconKey === 'saved';
   return (
@@ -563,7 +727,8 @@ function ChipView({ copy }: { copy: ChipCopy }) {
           <motion.div key={copy.title + copy.hint + (copy.detail ?? '')} className="absolute inset-0 flex flex-col justify-center leading-tight"
             initial={{ y: 16, opacity: 0, filter: 'blur(5px)' }} animate={{ y: 0, opacity: 1, filter: 'blur(0px)' }}
             exit={{ y: -16, opacity: 0, filter: 'blur(5px)', transition: { duration: .2, ease: 'easeIn' } }} transition={ROLL}>
-            <div className="lg-title truncate">{copy.title}</div>
+            <div className="lg-title flex min-w-0 items-center gap-1.5"><span className="truncate">{copy.title}</span>
+              {!!copy.count && copy.count > 1 && <span className="lg-count num" data-count={copy.count}>×{copy.count}</span>}</div>
             <motion.div className="lg-faint lg-hint mt-[2px] truncate" initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ delay: .06, duration: .3 }}>{copy.hint}</motion.div>
             {copy.detail && <motion.div className="lg-faint lg-hint mt-[1px] truncate" initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ delay: .1, duration: .3 }}>{copy.detail}</motion.div>}
           </motion.div>
@@ -574,12 +739,35 @@ function ChipView({ copy }: { copy: ChipCopy }) {
 }
 
 function LiveView({ model, reduced }: { model: Model; reduced: boolean }) {
-  const recording = model.phase === 'recording' && !model.done;
+  const active = model.phase === 'recording' && !model.done;
+  const micOff = active && (model.mic === 'warming' || model.mic === 'slow');
+  // A PV60 microphone still opening (warming, then slow): not listening yet, no timer yet. Once the
+  // stop is pressed it is the tail, with nothing heard: never "press the key again" any more.
+  const opening = micOff && !model.tail;
+  const unheard = micOff && model.tail;
+  const recording = active && !micOff && !model.tail;
+  // The session ended without a result (cancelled before it finished): never '正在听'.
+  const stopped = !model.done && !isBusy(model.phase);
   const tail = Array.from(shownText(model)).slice(-18);
-  const wave = recording ? 'listening' : model.phase === 'processing' ? 'thinking' : 'idle';
+  const wave = active && !micOff ? 'listening' : model.phase === 'processing' ? 'thinking' : 'idle';
+  const owner = liveOwner(model), pending = livePending(model);
+  const fill = model.done ? 'var(--ok)' : stopped ? 'var(--lg-muted-orb)' : opening && model.mic === 'slow' ? 'var(--warn)' : `var(--${model.sessionMode})`;
+  const title = model.phase === 'processing' ? <span className="shimmer">正在识别</span> : model.phase === 'starting' ? '正在接入'
+    : stopped ? '已中断' : model.tail ? '正在收尾…' : opening ? (model.mic === 'slow' ? '麦克风还在打开' : '开麦中…') : '正在听';
+  const time = <Elapsed since={model.startedAt} until={model.stoppedAt} />;
+  const sub = unheard ? '还没收到笔的声音'
+    : opening ? (model.mic === 'slow' ? '没反应就按语音键结束再重来' : '响提示音后再开口')
+    : stopped ? <>{model.startedAt != null && <>{time} · </>}本段没有完成</>
+    // No timer: restored from a snapshot mid-recognition, or a PV60 microphone that never went live.
+    : model.phase === 'processing' && model.startedAt == null ? (model.unheard ? '没有收到笔的声音' : '声音已收到')
+    : <>{time}{recording ? ' · 说完出字' : model.tail ? ' · 马上识别' : ''}</>;
+  const badges = <>
+    {owner && <span className="lg-chip shrink-0" data-owner title="正在录音的笔">{owner}</span>}
+    {pending && <span className="lg-chip shrink-0" data-pending title="本段结束后切换">{pending}</span>}
+  </>;
   return (
-    <div className="flex h-[54px] items-center gap-2.5 pl-[9px] pr-[18px]">
-      <Orb pulse={recording} fill={model.done ? 'var(--ok)' : `var(--${model.sessionMode})`} ping={model.done}>
+    <div className="flex h-[54px] items-center gap-2.5 pl-[9px] pr-[18px]" data-mic={active ? model.mic ?? 'live' : undefined} data-tail={(active && model.tail) || undefined}>
+      <Orb pulse={recording} reduced={reduced} fill={fill} ping={model.done}>
         <AnimatePresence mode="popLayout" initial={false}>
           <motion.span key={model.done ? 'done' : 'mic'} className="grid place-items-center text-white"
             initial={{ scale: .35, opacity: 0, filter: 'blur(3px)' }} animate={{ scale: 1, opacity: 1, filter: 'blur(0px)' }}
@@ -603,20 +791,21 @@ function LiveView({ model, reduced }: { model: Model; reduced: boolean }) {
               <span>{tail.slice(0, -2).join('')}<span className="opacity-55">{tail.slice(-2).join('')}</span></span>
             </div>
             {model.whisper && <WhisperTag />}
-            <span className="lg-faint shrink-0 text-[11.5px]"><Elapsed since={model.startedAt} /></span>
+            {badges}
+            {/* The recording's length: frozen once the stop is pressed (never counting through recognition). */}
+            {model.startedAt != null && <span className="lg-faint shrink-0 text-[11.5px]">{time}</span>}
           </motion.div>
         ) : (
           /* The voice line carries the moment until the recognizer streams words. */
           <motion.div key="wave" className="flex min-w-0 flex-1 items-center gap-3" data-wave-only
             initial={false} animate={{ ...SHOWN, transition: QUICK }} exit={{ opacity: 0, filter: 'blur(4px)', transition: { duration: .14 } }}>
             <div className="min-w-0 flex-1 leading-tight">
-              <div className="flex items-center gap-1.5 text-[13.5px] font-semibold">
-                {model.phase === 'processing' ? <span className="shimmer">正在识别</span> : model.phase === 'starting' ? '正在接入' : '正在听'}
+              <div className="flex min-w-0 items-center gap-1.5 text-[13.5px] font-semibold">
+                <span className="truncate" data-live-title>{title}</span>
                 {model.whisper && <WhisperTag />}
+                {badges}
               </div>
-              <div className="lg-faint mt-[2px] truncate text-[11.5px]">
-                <Elapsed since={model.startedAt} />{recording ? ' · 说完出字' : ''}
-              </div>
+              <div className="lg-faint mt-[2px] truncate text-[11.5px]">{sub}</div>
             </div>
             <LiveWave width={112} height={34} state={wave} tone={model.sessionMode} reduced={reduced} className="shrink-0" />
           </motion.div>
@@ -635,11 +824,17 @@ function NoteView({ model, bodyRef, reduced, listening, onPin, onClose }: {
   const scroller = useRef<HTMLDivElement>(null);
   const text = shownText(model);
   // The card stays mounted from one note to the next: "已复制" belongs to its own session.
-  useEffect(() => { clearTimeout(reset.current); setCopied(false); }, [model.startedAt]);
+  useEffect(() => { clearTimeout(reset.current); setCopied(false); }, [model.session]);
   useEffect(() => () => clearTimeout(reset.current), []);
   useEffect(() => { scroller.current?.scrollTo({ top: scroller.current.scrollHeight, behavior: reduced ? 'auto' : 'smooth' }); }, [text, reduced]);
   // The session ended without a result (cancelled, or the core exited): never "正在整理…".
   const stopped = !model.done && !isBusy(model.phase);
+  // A PV60 microphone still opening: not listening yet (no tint, no timer). The stop pressed
+  // meanwhile is the tail with nothing heard: said as such, never "press the key again".
+  const micOff = model.phase === 'recording' && !model.done && (model.mic === 'warming' || model.mic === 'slow');
+  const opening = micOff && !model.tail;
+  const unheard = micOff && model.tail;
+  const owner = liveOwner(model);
   const stage = listening ? 'listening' : model.done ? 'answer' : model.phase === 'processing' && text ? 'thinking' : 'idle';
   async function copy() {
     if (!model.text) return;
@@ -654,10 +849,14 @@ function NoteView({ model, bodyRef, reduced, listening, onPin, onClose }: {
   // No words to show (yet): the voice line fills the card - while listening, and as it
   // settles into "thinking" until the saved text arrives.
   const prompt = !model.done && !text;
-  const caption = listening ? '说完显示文字 · 再按一下结束并保存'
+  const caption = listening ? (model.tail ? '最后几个字正在收进来' : '说完显示文字 · 再按一下结束并保存')
+    : unheard ? '正在收尾 · 还没收到笔的声音'
+    : opening ? (model.mic === 'slow' ? '麦克风还在打开 · 没反应就按语音键结束再重来' : '开麦中 · 响提示音后再开口')
     : model.phase === 'processing' ? '马上显示整理好的文字' : model.phase === 'starting' ? '开头的声音已暂存' : '';
   const footer = model.savedAt ? `已保存于 ${clock(model.savedAt)}`
     : stopped ? '本段没有完成，未保存'
+    : unheard ? '正在结束本段'
+    : opening ? '麦克风打开后开始计时'
     : listening ? (!text ? '声线随音量变化 · 结束后定稿' : '实时文字 · 结束后定稿')
       : model.phase === 'starting' ? '正在接入语音引擎' : '正在识别完整内容';
   return (
@@ -667,17 +866,20 @@ function NoteView({ model, bodyRef, reduced, listening, onPin, onClose }: {
         <motion.span {...stagger(1)} className="text-[13.5px] font-bold tracking-tight" data-tauri-drag-region>笔记</motion.span>
         <motion.span {...stagger(2)} className="flex items-center gap-1.5 text-[12px] font-semibold" data-tauri-drag-region>
           <AnimatePresence mode="popLayout" initial={false}>
-            <motion.span key={listening ? 'listen' : model.done ? 'done' : stopped ? 'stopped' : model.phase} className="flex items-center gap-1.5"
+            <motion.span key={listening ? (model.tail ? 'tail' : 'listen') : model.done ? 'done' : stopped ? 'stopped' : unheard ? 'unheard' : opening ? model.mic! : model.phase} className="flex items-center gap-1.5"
               initial={{ opacity: 0, y: 6, filter: 'blur(3px)' }} animate={{ opacity: 1, y: 0, filter: 'blur(0px)' }} exit={{ opacity: 0, y: -6, filter: 'blur(3px)' }} transition={ROLL}>
-              {listening ? <><i className="rec-dot" />正在听 <span className="lg-faint"><Elapsed since={model.startedAt} /></span></>
+              {listening ? <>{model.tail ? '正在收尾…' : <><i className="rec-dot" />正在听</>} <span className="lg-faint"><Elapsed since={model.startedAt} until={model.stoppedAt} /></span></>
                 : model.done ? <span style={{ color: 'var(--lg-ok)' }} className="flex items-center gap-1"><DrawCheck size={13} />已保存</span>
-                  : model.phase === 'starting' ? <span className="lg-faint">正在接入…</span>
-                    : stopped ? <span className="lg-faint">已中断</span>
-                      : <span className="shimmer">正在整理…</span>}
+                  : unheard ? <span className="lg-faint">正在收尾…</span>
+                    : opening ? <span className="lg-faint">{model.mic === 'slow' ? '麦克风还在打开' : '开麦中…'}</span>
+                      : model.phase === 'starting' ? <span className="lg-faint">正在接入…</span>
+                        : stopped ? <span className="lg-faint">已中断</span>
+                          : <span className="shimmer">正在整理…</span>}
             </motion.span>
           </AnimatePresence>
         </motion.span>
         {model.whisper && <WhisperTag />}
+        {owner && <span className="lg-chip" data-owner title="正在录音的笔">{owner}</span>}
         {model.pending && <span className="lg-chip">结束后切到{MODE_INFO[model.pending].label}</span>}
         <span className="flex-1 self-stretch" data-tauri-drag-region />
         <button className={`lg-btn ${model.pinned ? 'is-on' : ''}`} onClick={onPin} aria-pressed={model.pinned} aria-label={model.pinned ? '取消固定' : '固定便签'} title={model.pinned ? '取消固定' : '固定便签'}>
@@ -704,7 +906,7 @@ function NoteView({ model, bodyRef, reduced, listening, onPin, onClose }: {
           ) : (
             <motion.div key="score" className="pt-1"
               initial={{ opacity: 0, filter: 'blur(6px)' }} animate={{ opacity: 1, filter: 'blur(0px)' }} transition={{ duration: .3, ease: EASE }}>
-              <VoiceScore text={text || '…'} stage={stage} envelope={model.done ? model.envelope : null} size={17} onColor={listening} reduced={reduced} />
+              <VoiceScore text={text || '…'} stage={stage} envelope={model.done ? model.envelope : null} size={17} onColor={listening} reduced={reduced} className="capsule-score" />
             </motion.div>
           )}
         </AnimatePresence>

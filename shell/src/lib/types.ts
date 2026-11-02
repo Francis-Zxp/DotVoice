@@ -3,12 +3,23 @@ export type Mode = 'input' | 'notes' | 'present';
 export type Tool = 'mouse' | 'laser' | 'spotlight' | 'magnifier';
 export type Category = 'idea' | 'paper';
 export type DeviceId = 'baseus' | 'pv60';
+/** The preferred device: 'auto' (the default) records from whichever pen is pressed. Both pens
+    stand by either way; a model only names the pen the pages describe. */
+export type DevicePreference = DeviceId | 'auto';
 /** Live words from OpenLess or the selected online recognizer. */
 export type LiveSource = 'remote' | 'cloud';
 
 export type OverlayAnchor = 'top-left' | 'top-center' | 'top-right' | 'center-left' | 'center' | 'center-right' | 'bottom-left' | 'bottom-center' | 'bottom-right';
 export interface OverlayLayout { anchor: OverlayAnchor; controller: boolean; active: boolean; monitor: string | null }
 export interface OverlayEnvelope<T = unknown> { seq: number; model: T }
+
+/** A PV60-owned recording's microphone (phase 'recording' only): warming = switched on, no
+    fresh audio yet; live = the first fresh buffer arrived (the start cue plays now, the timer
+    starts); slow = 1.2 s without audio (the core keeps asking the pen). */
+export type MicState = 'warming' | 'live' | 'slow';
+
+/** The pen a refusal or a recording belongs to (receiver null: not known). */
+export interface PenRef { model: DeviceId | null; receiver: string | null }
 
 export interface CoreState {
   phase: Phase;
@@ -17,17 +28,61 @@ export interface CoreState {
   destination?: 'input' | 'notes';
   /** The current session applies whisper (气声) boosting. */
   whisper?: boolean;
+  /** Absent in an older core and for a Baseus recording (its microphone is live at once). */
+  mic?: MicState;
+  /** The recording's pen while starting / recording / processing, and its instances label. */
+  owner?: PenRef | null;
+  owner_label?: string;
+  /** The stop was pressed; the last words (the tail) are still coming in. */
+  tail?: boolean;
+}
+
+/** 'refusal' events: a pen press that did not start (or end) anything, worded by the core.
+    quiet: someone is recording (no sound was played; the capsule adds a small pill beside
+    that card). latched: a Baseus pen's light is on although nothing records. */
+export interface Refusal {
+  reason: string;
+  title: string;
+  hint: string;
+  pen_label?: string;
+  owner_label?: string;
+  latched?: boolean;
+  quiet?: boolean;
+  at?: number;
+}
+
+/** 'latch' events: reminder = a refused Baseus pen's light is still on after the recording
+    ended; off = that pen reported its microphone off. */
+export interface LatchNotice {
+  kind: 'reminder' | 'off';
+  title: string;
+  hint?: string;
+  pen_label?: string;
+}
+
+/** Per-recording timing (usage recent_sessions[].latency); null where unknown. */
+export interface SessionLatency {
+  stop_to_text_ms?: number | null;
+  tail_ms?: number | null;
+  start_ms?: number | null;
+  mic_ms?: number | null;
+  partials?: number | null;
+  first_partial_ms?: number | null;
+  engine?: string | null;
 }
 
 /** One physical pen (one 2.4G receiver). Several of the same model can be plugged in. */
 export interface PenInstance {
   id: string; // stable, e.g. "baseus:3f9a12c0"
   model: DeviceId;
-  label: string; // "倍思 #1" by default, renamable
+  label: string; // "BS-OH085 #1" by default, renamable
   present: boolean;
-  battery: { percent: number; reported_at: number } | null;
+  /** estimate: worked out from the pen's voltage (the PV60), not a percentage it sent. */
+  battery: { percent: number; reported_at: number; estimate?: boolean } | null;
   last_used: number | null; // epoch seconds
   active: boolean; // this pen is recording now
+  /** A refused Baseus press left this pen's microphone (and light) on (absent in an older core). */
+  latched?: boolean;
 }
 
 export type WhisperMode = 'auto' | 'on' | 'off';
@@ -41,6 +96,24 @@ export interface Device {
   modes: string[];
   /** The receiver's microphone name as Windows lists it (e.g. BaseusPresent). */
   microphone?: string;
+  /** The PV60's standby (absent in an older core). */
+  standby?: Pv60Standby;
+}
+
+/** The PV60 standby: its state, why it last failed, and what its receiver showed. ready: the
+    handshake was acknowledged and the handle is healthy. pen_at: the pen's own last activity
+    (a keepalive reply with its id, a key, a voltage or pick-up event); none is no error - the
+    pen may be switched off or asleep. Times are epoch seconds. */
+export interface Pv60Standby {
+  state: 'absent' | 'off' | 'starting' | 'ready' | 'retrying';
+  message?: string;
+  ready?: boolean;
+  pen_at?: number | null;
+  pen_what?: 'reply' | 'key' | 'voltage' | 'pickup' | null;
+  reply?: string | null;
+  reply_at?: number | null;
+  battery_mv?: number | null;
+  battery_at?: number | null;
 }
 
 /* ── Speech engines (bridge.engines) ── */
@@ -147,7 +220,8 @@ export interface Prefs {
     all_monitors?: boolean; anchor?: OverlayAnchor; positions?: Record<string, { x: number; y: number }> };
   airmouse: { enabled: boolean; skip_slideshow: boolean };
   hotkeys: { toggle_mode: string; arm_toggle: string };
-  appearance: { theme: 'system' | 'light' | 'dark' | 'glass'; reduced_motion: boolean; live_shortcut?: boolean };
+  appearance: { theme: 'system' | 'light' | 'dark' | 'glass' | 'glass-light'; reduced_motion: boolean; live_shortcut?: boolean;
+    reduce_transparency?: boolean; glass_lite?: boolean };
   present: { tool: Tool; hide_cursor: boolean; zoom?: number };
   /** Optional so an older core without these keys still renders (defaults shown).
       armed: the user's last 启用 / 暂停, written only by the core (never sent from the UI). */
@@ -161,15 +235,18 @@ export interface Prefs {
   /** done: the first-run wizard finished or was skipped. */
   setup?: { done: boolean };
   /** run_elevated (兼容管理员权限窗口): mirrors the shell's logon task; changed only through
-      shell.elevationSet (UAC + restart). Absent in an older core.
+      shell.elevationSet (UAC + core connection). Absent in an older core.
       restore_armed: at launch, voice is enabled again if it was when DotVoice last ran
       (absent = on). */
   general?: { run_elevated: boolean; restore_armed?: boolean };
 }
 
-/** The shell's elevation_status: DotVoice as administrator (兼容管理员权限窗口). */
+/** The shell's elevation_status: protected administrator core (兼容管理员权限窗口). */
 export interface ElevationStatus {
+  /** UI token only; administrator support is determined by agent_connected. */
   elevated: boolean;
+  agent_connected?: boolean;
+  agent_error?: string | null;
   /** An administrator account that can elevate (and not the UI self-check). */
   available: boolean;
   /** The logon task "DotVoice (管理员)": absent, for this DotVoice.exe, or for another copy. */
@@ -242,7 +319,7 @@ export interface Usage {
   totals: { observed: number; armed: number; recording: number; sessions: number; audio_seconds?: number; speech_seconds?: number };
   battery: { percent: number; raw?: number; reported_at: number; source: string } | null;
   battery_samples: { percent: number; at: number }[];
-  recent_sessions: { audio_seconds: number; speech_seconds: number; ended: number; outcome: string }[];
+  recent_sessions: { audio_seconds: number; speech_seconds: number; ended: number; outcome: string; latency?: SessionLatency | null }[];
   reduced_motion: boolean;
   warning: string;
   now: number;
@@ -279,9 +356,10 @@ export interface Result {
   /** The hotkey bridge: another app typed the words (text is empty). */
   external?: boolean;
   app?: string;
-  /** The typed text did not arrive: an administrator window dropped it ('elevated'), or Windows
-      refused some ('partial') or all ('refused') keystrokes. It is kept (and, copied, on the clipboard). */
-  not_typed?: 'elevated' | 'partial' | 'refused';
+  /** The typed text did not arrive: an administrator window dropped it ('elevated'), Windows
+      refused some ('partial') or all ('refused') keystrokes, or another window came to the front
+      after the start ('moved'). It is kept (and, copied, on the clipboard). */
+  not_typed?: 'elevated' | 'partial' | 'refused' | 'moved';
   copied?: boolean;
   not_typed_message?: string;
 }
@@ -315,7 +393,11 @@ export interface Snapshot {
   devices: Device[];
   /** Every pen seen (present or not); absent in an older core. */
   instances?: PenInstance[];
+  /** The model the pages describe: the preferred one, else (automatic) the only pen plugged in. */
   selected: DeviceId;
+  /** Absent in an older core (its selection was exclusive). */
+  preference?: DevicePreference;
+  /** The PV60 voice key's recording mode. */
   mode: 'hold' | 'toggle';
   tidepool: Tidepool;
   destination: Mode;
@@ -362,9 +444,11 @@ export interface OverlayMonitor {
 export interface ProbeEvent {
   interface: string;
   code?: string;
+  label?: string;   // a known key's name ('语音键长按（飞鼠）')
   vk?: number;
   down?: boolean;
   buttons?: number;
+  wheel?: number;   // PV60 mouse wheel delta
   hex?: string;
   at: number;
 }

@@ -1,7 +1,9 @@
 import { AnimatePresence, motion, useIsPresent } from 'motion/react';
 import { Check, Copy, Inbox, NotebookPen, Pencil, Plus, Search, SearchX, Sparkles, Trash2, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Empty, PageHeader, spring } from '../components/ui';
+import { Empty, LiquidSurface, PageHeader, spring } from '../components/ui';
+import { LENS } from '../lib/liquidGlass';
+import { describedModel, recordKey } from '../lib/devices';
 import { clock, dayKey, dayLabel, duration, fullDate, shortClock } from '../lib/format';
 import { act, useStore } from '../lib/store';
 import { runs, suggestTag } from '../lib/transcript';
@@ -17,6 +19,11 @@ export function NotesPage() {
   const warning = useStore((s) => s.notesWarning);
   const refresh = useStore((s) => s.refreshNotes);
   const notify = useStore((s) => s.notify);
+  // The empty states name the keys of the pens actually plugged in (a PV60 has a voice key and no ⑦).
+  const selected = useStore((s) => s.selected);
+  const key = useStore((s) => recordKey(s.devices.filter((d) => d.present).map((d) => d.id), selected));
+  const model = useStore((s) => describedModel(s.devices.filter((d) => d.present).map((d) => d.id), selected));
+  const switchKey = useStore((s) => (s.bindings ? s.bindings.devices?.[model]?.toggle_mode?.label ?? '' : model === 'pv60' ? '' : '长按 ⑦'));
   const [filter, setFilter] = useState<string>('');
   const [query, setQuery] = useState('');
   // Back on the page, a note with an unsaved draft opens first.
@@ -28,6 +35,8 @@ export function NotesPage() {
   // Ctrl+F finds, Esc clears the search.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      // A dialog (key recording, the setup wizard) owns the keyboard until it closes (B32).
+      if (document.querySelector('[aria-modal="true"]')) return;
       if (e.ctrlKey && !e.altKey && e.key.toLowerCase() === 'f') { e.preventDefault(); search.current?.focus(); search.current?.select(); }
     };
     window.addEventListener('keydown', onKey);
@@ -83,7 +92,7 @@ export function NotesPage() {
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <PageHeader eyebrow="先留住，再慢慢想" title="笔记" meta={notes.length ? `${notes.length} 条` : undefined}>
+      <PageHeader title="笔记" meta={notes.length ? `${notes.length} 条` : undefined}>
         <label className="search">
           <Search size={15} className="search-ico" />
           <input ref={search} className="field pl-9 pr-9" placeholder="搜索笔记" value={query} onChange={(e) => setQuery(e.target.value)} aria-label="搜索笔记"
@@ -96,7 +105,7 @@ export function NotesPage() {
           </AnimatePresence>
         </label>
       </PageHeader>
-      <div className="mb-3 flex flex-wrap gap-1" role="group" aria-label="按标签筛选">
+      <div className="scroll mb-3 flex max-h-16 shrink-0 flex-wrap gap-1" role="group" aria-label="按标签筛选">
         {filters.map((f) => {
           const on = filter === f.id;
           return (
@@ -112,13 +121,13 @@ export function NotesPage() {
           <div className="scroll scroll-even relative z-[1] min-h-0 flex-1 px-1 pb-2">
             {groups.length === 0 && (
               <Empty icon={query || filter ? <SearchX size={20} /> : <NotebookPen size={20} />} title={query || filter ? '没有匹配的笔记' : '还没有笔记'}>
-                {query || filter ? '换个关键词，或回到“全部”。' : '切到“笔记”模式，按 ⑥ 说话，说完再按一次就会保存在这里。'}
+                {query || filter ? '换个关键词，或回到“全部”。' : `切到“笔记”模式，按 ${key} 说话，说完再按一次就会保存在这里。`}
               </Empty>
             )}
             {groups.map((group) => (
               <div key={group.key}>
                 <div className="sticky top-0 z-10 px-2 pb-1 pt-3">
-                  <span className="day-chip">{group.label}</span>
+                  <LiquidSurface as="span" className="day-chip" lens={LENS.chip24}>{group.label}</LiquidSurface>
                 </div>
                 <AnimatePresence initial={false}>
                   {group.items.map((note) => {
@@ -153,7 +162,7 @@ export function NotesPage() {
               </DetailPane>
             ) : (
               <motion.div key="empty" className="m-auto max-w-[380px] text-center" initial={{ opacity: 0 }} animate={{ opacity: 1 }}>
-                <Empty icon={<NotebookPen size={20} />} title="还没说出的想法，也值得被认真记下。">长按 ⑦ 切到笔记模式，按 ⑥ 说话；屏幕上方的便签随声线起伏，说完显示整段文字。</Empty>
+                <Empty icon={<NotebookPen size={20} />} title="还没说出的想法，也值得被认真记下。">{switchKey ? `${switchKey} ` : ''}切到笔记模式，按 {key} 说话；屏幕上方的便签随声线起伏，说完显示整段文字。</Empty>
               </motion.div>
             )}
           </AnimatePresence>
@@ -218,7 +227,7 @@ function TagEditor({ note, allTags }: { note: Note; allTags: string[] }) {
           if (draft.trim() && await save([...note.tags, draft.trim()])) { setDraft(''); setAdding(false); }
         }}>
           <input autoFocus disabled={saving} list="tag-options" className="field h-7 w-[120px] text-[12.5px]" value={draft} onChange={(e) => setDraft(e.target.value)}
-            onBlur={() => !draft && setAdding(false)} placeholder="标签名" maxLength={12} />
+            onBlur={() => !draft && setAdding(false)} placeholder="标签名" aria-label="新标签" maxLength={12} />
           <datalist id="tag-options">{options.map((t) => <option key={t} value={t} />)}</datalist>
         </form>
       ) : (
@@ -270,18 +279,22 @@ function NoteDetail({ note, allTags, onDelete, onEdit, onEditing }: {
 
   return (
     <>
-      <div className="flex flex-wrap items-center gap-2 text-[12.5px]">
-        <span className="num font-semibold" style={{ color: 'var(--text-2)' }}>{fullDate(note.created)}</span>
-        {note.duration != null && <span className="faint">录音 {duration(note.duration)}</span>}
-        {note.updated && <span className="faint">· 已于 {shortClock(note.updated)} 修改</span>}
+      <div className="scroll min-h-0 max-h-[35%] pr-2">
+        <div className="flex flex-wrap items-center gap-2 text-[12.5px]">
+          <span className="num font-semibold" style={{ color: 'var(--text-2)' }}>{fullDate(note.created)}</span>
+          {note.duration != null && <span className="faint">录音 {duration(note.duration)}</span>}
+          {note.updated && <span className="faint">· 已于 {shortClock(note.updated)} 修改</span>}
+        </div>
+        <h2 className="title-lg mt-2" style={{ fontSize: 24 }}>{note.title}</h2>
+        <div className="mt-3"><TagEditor note={note} allTags={allTags} /></div>
       </div>
-      <h2 className="title-lg mt-2" style={{ fontSize: 24 }}>{note.title}</h2>
-      <div className="mt-3"><TagEditor note={note} allTags={allTags} /></div>
-      <div className="mt-4 flex flex-wrap items-center gap-2">
+      <div className="mt-4 flex shrink-0 flex-wrap items-center gap-2">
         <div className="segmented" role="group" aria-label="版本">
           {[['clean', '整理稿'], ['source', '服务返回稿']].map(([value, label]) => (
             <button key={value} aria-pressed={(value === 'source') === source} onClick={() => !editing && setSource(value === 'source')}>
-              {(value === 'source') === source && <motion.i layoutId="version-thumb" className="thumb" transition={{ type: 'spring', stiffness: 520, damping: 36 }} />}
+              {/* Slides only between the two versions: entering or leaving 编辑 can move the whole row
+                  (a tight window shrinks the header), and the thumb must move with it, not glide after it. */}
+              {(value === 'source') === source && <motion.i layoutId="version-thumb" layoutDependency={source} className="thumb" transition={{ type: 'spring', stiffness: 520, damping: 36 }} />}
               <span>{label}</span>
             </button>
           ))}
@@ -292,24 +305,22 @@ function NoteDetail({ note, allTags, onDelete, onEdit, onEditing }: {
           <button className="btn btn-ghost btn-sm btn-danger" disabled={saving} onClick={onDelete} title="删除（可撤销）"><Trash2 size={14} />删除</button>
         </div>
       </div>
-      <div className="scroll mt-4 min-h-0 flex-1 pr-2">
+      <div className="scroll mt-4 min-h-[120px] flex-1 pr-2" data-note-body>
         {editing ? (
-          <>
-            <textarea className="field min-h-[260px] text-[15px]" disabled={saving} value={draft} onChange={(e) => setDraft(e.target.value)} aria-label="编辑整理稿" autoFocus />
-            <div className="mt-3 flex gap-2">
-              <button className="btn btn-primary btn-sm" disabled={saving} onClick={save}><Check size={14} />{saving ? '正在保存…' : '保存修改'}</button>
-              <button className="btn btn-ghost btn-sm" disabled={saving} onClick={stopEditing}><X size={14} />取消</button>
-            </div>
-          </>
+          <textarea className="field h-full min-h-[120px] text-[15px]" disabled={saving} value={draft} onChange={(e) => setDraft(e.target.value)} aria-label="编辑整理稿" autoFocus />
         ) : (
           <div className="note-body" style={{ userSelect: 'text', whiteSpace: 'pre-wrap' }}>
             {runs(text).map((r, i) => r.mark ? <span key={i} className="mark">{r.text}</span> : <span key={i}>{r.text}</span>)}
           </div>
         )}
+        <p className="faint mt-4 border-t pt-3 text-[12px]" style={{ borderColor: 'var(--hair)' }}>
+          服务返回稿原样保存；整理稿去掉独立语气词并分段，可以修改。删除的笔记在回收站保留 30 天。
+        </p>
       </div>
-      <p className="faint mt-4 border-t pt-3 text-[12px]" style={{ borderColor: 'var(--hair)' }}>
-        服务返回稿原样保存；整理稿去掉独立语气词并分段，可以修改。删除的笔记在回收站保留 30 天。
-      </p>
+      {editing && <div className="mt-3 flex shrink-0 gap-2">
+        <button className="btn btn-primary btn-sm" disabled={saving} onClick={save}><Check size={14} />{saving ? '正在保存…' : '保存修改'}</button>
+        <button className="btn btn-ghost btn-sm" disabled={saving} onClick={stopEditing}><X size={14} />取消</button>
+      </div>}
     </>
   );
 }

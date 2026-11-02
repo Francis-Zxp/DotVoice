@@ -19,7 +19,8 @@ async function check(name, test) {
 }
 const secondary = String.raw`\\.\DISPLAY2`;
 try {
-  await page.goto('http://localhost:5184/');
+  // The dev server compiles the app on the first visit (about 5 s cold): only that load gets longer.
+  await page.goto('http://localhost:5184/', { timeout: 30000 });
   await page.locator('.nav-item', { hasText: '设置' }).click();
   const scope = page.getByRole('combobox', { name: '胶囊显示范围' });
   const select = page.getByRole('combobox', { name: '胶囊显示器' });

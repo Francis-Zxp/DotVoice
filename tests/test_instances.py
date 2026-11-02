@@ -6,6 +6,7 @@ no device, microphone or cfgmgr32 call is involved.
 import json
 from pathlib import Path
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -159,7 +160,7 @@ class RegistryTests(unittest.TestCase):
         self.assertFalse(registry.update_present(found(A_HID, A_KBD)), 'no change, no event')
         self.now[0] += 60
         registry.update_present(found(A_HID, A_KBD, B_HID))
-        self.assertEqual(self.labels(registry), {A_ID: ('倍思 #1', True), B_ID: ('倍思 #2', True)})
+        self.assertEqual(self.labels(registry), {A_ID: ('BS-OH085 #1', True), B_ID: ('BS-OH085 #2', True)})
         registry.rename(B_ID, '  小明的\n笔 ')
         self.assertEqual(registry.label(B_ID), '小明的 笔')
         with self.assertRaises(ValueError):
@@ -168,17 +169,32 @@ class RegistryTests(unittest.TestCase):
             registry.rename('baseus:00000000', '无')
         registry.update_present(found(A_HID))  # B unplugged: still listed, by name
         again = self.registry()
-        self.assertEqual(self.labels(again), {A_ID: ('倍思 #1', False), B_ID: ('小明的 笔', False)})
+        self.assertEqual(self.labels(again), {A_ID: ('BS-OH085 #1', False), B_ID: ('小明的 笔', False)})
         again.rename(B_ID, '')
-        self.assertEqual(again.label(B_ID), '倍思 #2', 'an empty name restores the default')
+        self.assertEqual(again.label(B_ID), 'BS-OH085 #2', 'an empty name restores the default')
         saved = json.loads(self.path.read_text(encoding='utf-8'))
         self.assertEqual([item['seq'] for item in saved['instances']], [1, 2])
+
+    def test_an_unchanged_battery_still_moves_its_report_time_once_a_minute(self):
+        # "x 分钟前上报" on the pages: a pen that keeps reporting 80 % must not look silent.
+        registry = self.registry()
+        registry.update_present(found(A_HID))
+        self.assertTrue(registry.battery(A_ID, 80))
+        self.now[0] += 30
+        self.assertFalse(registry.battery(A_ID, 80), 'not every report: at most once a minute')
+        self.assertEqual(registry.snapshot()[0]['battery']['reported_at'], 1000.0)
+        self.now[0] += 31
+        self.assertTrue(registry.battery(A_ID, 80))
+        self.assertEqual(registry.snapshot()[0]['battery'], {'percent': 80, 'reported_at': 1061.0})
+        self.assertTrue(registry.battery(A_ID, 79), 'a new percentage at once')
+        saved = json.loads(self.path.read_text(encoding='utf-8'))
+        self.assertEqual(saved['instances'][0]['battery']['percent'], 79)
 
     def test_receivers_found_together_are_numbered_by_usb_location(self):
         registry = self.registry()
         registry.update_present(found(B_HID, A_HID))
-        self.assertEqual(registry.label(A_ID), '倍思 #1')  # ...&0&2 before ...&0&3
-        self.assertEqual(registry.label(B_ID), '倍思 #2')
+        self.assertEqual(registry.label(A_ID), 'BS-OH085 #1')  # ...&0&2 before ...&0&3
+        self.assertEqual(registry.label(B_ID), 'BS-OH085 #2')
 
     def test_only_receiver_moved_to_another_port_keeps_its_name(self):
         registry = self.registry()
@@ -188,12 +204,12 @@ class RegistryTests(unittest.TestCase):
         registry.update_present(found(B_HID))  # same pen, other USB port
         self.assertEqual(self.labels(registry), {B_ID: ('我的笔', True)})
         registry.update_present(found(A_HID, B_HID))
-        self.assertEqual(registry.label(A_ID), '倍思 #2', 'with two known pens nothing is guessed')
+        self.assertEqual(registry.label(A_ID), 'BS-OH085 #2', 'with two known pens nothing is guessed')
 
     def test_unreadable_tree_means_one_receiver_per_model(self):
         registry = self.registry(FakeTree())
         registry.update_present(found(A_HID, A_KBD))
-        self.assertEqual(self.labels(registry), {fallback_id('baseus'): ('倍思 #1', True)})
+        self.assertEqual(self.labels(registry), {fallback_id('baseus'): ('BS-OH085', True)})
         self.assertEqual(registry.observe(A_HID.upper()), (fallback_id('baseus'), False))
         self.assertEqual(registry.default_target('baseus'), {'id': fallback_id('baseus'), 'parent': None})
 
@@ -212,7 +228,16 @@ class RegistryTests(unittest.TestCase):
         registry = self.registry()
         self.assertTrue(registry.warning)
         registry.update_present(found(A_HID))
-        self.assertEqual(registry.label(A_ID), '倍思 #1')
+        self.assertEqual(registry.label(A_ID), 'BS-OH085')
+
+    def test_a_pen_has_its_model_as_its_name_until_another_of_that_model_is_known(self):
+        registry = self.registry()
+        registry.update_present(found(A_HID))
+        self.assertEqual(self.labels(registry), {A_ID: ('BS-OH085', True)})
+        registry.update_present(found(A_HID, B_HID))
+        self.assertEqual(self.labels(registry), {A_ID: ('BS-OH085 #1', True), B_ID: ('BS-OH085 #2', True)})
+        registry.update_present(found(A_HID))  # B unplugged: still listed, so the numbers stay
+        self.assertEqual(self.labels(registry), {A_ID: ('BS-OH085 #1', True), B_ID: ('BS-OH085 #2', False)})
 
 
 class CoreRoutingTests(unittest.TestCase):
@@ -239,12 +264,15 @@ class CoreRoutingTests(unittest.TestCase):
     def notices(self):
         return [value for kind, value in self.events if kind == 'notice']
 
+    def refusals(self):
+        return [value for kind, value in self.events if kind == 'refusal']
+
     def test_each_pen_records_from_its_own_microphone_one_session_at_a_time(self):
         core = self.make()
         core._devices_changed(found(A_HID, A_KBD, B_HID))
         listed = core.snapshot()['instances']
         self.assertEqual([(i['id'], i['label'], i['present']) for i in listed],
-                         [(A_ID, '倍思 #1', True), (B_ID, '倍思 #2', True)])
+                         [(A_ID, 'BS-OH085 #1', True), (B_ID, 'BS-OH085 #2', True)])
         self.assertTrue(core.snapshot()['devices'], 'the model list is unchanged')
         self.assertIn('instances', [kind for kind, _ in self.events])
         self.arm(core)
@@ -260,7 +288,7 @@ class CoreRoutingTests(unittest.TestCase):
         self.assertIsNotNone(state[B_ID]['last_used'])
 
         press(core, A_HID, 0x74)  # pen A while B records: told to wait
-        wait_for(lambda: self.notices())
+        wait_for(lambda: self.notices() or self.refusals())  # (0.12: a refusal on the capsule)
         press(core, A_HID, 0x75)  # A's own latch releasing must not stop B
         time.sleep(.3)
         self.assertEqual(core.controller.phase, 'recording')
@@ -290,12 +318,39 @@ class CoreRoutingTests(unittest.TestCase):
         self.assertEqual(self.opened[-1].target['id'], B_ID)
         self.assertEqual(core.controller.session_destination, 'notes')
         press(core, A_HID, 0x7a)
-        wait_for(lambda: self.notices())
+        # 0.12: the capsule says who records (core refusal); the main window only without it.
+        wait_for(lambda: self.refusals())
+        self.assertEqual((self.refusals()[-1]['reason'], self.refusals()[-1]['owner_label']), ('other_pen', 'BS-OH085 #2'))
+        self.assertTrue(self.refusals()[-1]['latched'] and self.refusals()[-1]['quiet'])
+        self.assertEqual(self.notices(), [])
         press(core, A_HID, 0x7b)
         time.sleep(.3)
         self.assertEqual(core.controller.phase, 'recording', "pen A's 7B leaves B's note running")
         press(core, B_HID, 0x7b)
         wait_for(lambda: core.controller.phase == 'processing')
+        self.assertEqual(self.backend.calls.count('start'), 1)
+
+    def test_a_quick_note_pressed_while_another_pen_records_never_starts_later(self):
+        # The key-action thread may still be busy when the press arrives: what it decides must
+        # be what was true at the press, not after the other pen's recording has ended.
+        core = self.make()
+        core._devices_changed(found(A_HID, B_HID))
+        self.arm(core)
+        press(core, B_HID, 0x74)  # pen B records
+        wait_for(lambda: core.controller.phase == 'recording')
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        core._submit(gate.wait, 5)  # the key-action thread is held up
+        press(core, A_HID, 0x7a)  # ⑦ on pen A, while B records
+        press(core, B_HID, 0x75)
+        wait_for(lambda: core.controller.phase == 'processing')
+        self.backend.incoming.put({'type': 'result', 'text': '好'})
+        wait_for(lambda: core.controller.phase == 'idle')
+        gate.set()  # A's ⑦ is handled only now, with nothing recording
+        wait_for(lambda: self.refusals())  # decided at the press: B was recording
+        self.assertEqual(self.refusals()[-1]['reason'], 'other_pen')
+        time.sleep(.3)
+        self.assertEqual(core.controller.phase, 'idle', 'refused: never queued as the next recording')
         self.assertEqual(self.backend.calls.count('start'), 1)
 
     def test_battery_is_kept_per_pen_and_the_ledger_follows_pen_one(self):
@@ -308,7 +363,7 @@ class CoreRoutingTests(unittest.TestCase):
         self.assertIsInstance(state[B_ID]['battery']['reported_at'], float)
         self.assertEqual(core.ledger.data['battery']['percent'], 80, 'usage history is pen #1 only')
         alerts = [value for kind, value in self.events if kind == 'battery_alert']
-        self.assertEqual(alerts, [{'percent': 15, 'level': 20, 'instance': B_ID, 'label': '倍思 #2'}])
+        self.assertEqual(alerts, [{'percent': 15, 'level': 20, 'instance': B_ID, 'label': 'BS-OH085 #2'}])
         core.on_hid(report(A_HID, 0, battery=80))  # pen A's full battery never re-arms B's alert
         core.on_hid(report(B_HID, 0, battery=15))
         self.assertEqual(len([1 for kind, _ in self.events if kind == 'battery_alert']), 1)
@@ -317,7 +372,7 @@ class CoreRoutingTests(unittest.TestCase):
         core = self.make()
         core._devices_changed(found(A_HID, B_HID))
         answer = core.methods()['rename_instance'](id=B_ID, label='送小王')
-        self.assertEqual([i['label'] for i in answer['instances']], ['倍思 #1', '送小王'])
+        self.assertEqual([i['label'] for i in answer['instances']], ['BS-OH085 #1', '送小王'])
         self.assertEqual(self.events[-1], ('instances', answer['instances']))
         self.assertIn('error', core.rename_instance(id='baseus:ffffffff', label='x'))
         self.assertIn('error', core.rename_instance(id=B_ID, label=7))
@@ -344,7 +399,7 @@ class CoreRoutingTests(unittest.TestCase):
         self.assertEqual(len(self.opened), 1, 'no reopen: the only receiver already records')
         listed = core.snapshot()['instances']
         self.assertEqual([(i['id'], i['label'], i['active']) for i in listed],
-                         [(fallback_id('baseus'), '倍思 #1', True)])
+                         [(fallback_id('baseus'), 'BS-OH085', True)])
         core.on_hid(report(A_HID, 0x77))
         wait_for(lambda: core.controller.phase == 'processing')
         self.backend.incoming.put({'type': 'result', 'text': 'ok'})

@@ -13,7 +13,7 @@ from unittest.mock import patch
 from bridge import airmouse, audio
 from bridge.audio import STALL_CHECK, STALL_LIMIT, StallWatch
 from bridge.backend import BackendBusy
-from bridge.controller import BUSY_NOTICE, EXTERNAL_NOTES_NOTICE, MIC_OFF_NOTICE, OTHER_DEVICE_NOTICE, Controller
+from bridge.controller import EXTERNAL_NOTES_NOTICE, MIC_OFF_NOTICE, Controller
 from bridge.core import QUICK_MIC_OFF_NOTICE
 from bridge.keymap import Keymap
 
@@ -51,6 +51,9 @@ class CoreCase(unittest.TestCase):
 
     def notices(self):
         return [value for kind, value in self.events if kind == 'notice']
+
+    def refusals(self):
+        return [value for kind, value in self.events if kind == 'refusal']
 
 
 class FreshInstallKey8Tests(CoreCase):
@@ -181,6 +184,10 @@ class LostReleaseTests(CoreCase):
 class LatchDesyncTests(CoreCase):
     def armed_core(self):
         core = self.core()
+        # 0.12: with the capsule on (the default) a lost start is its "BS-OH085 笔麦已关闭" chip, worded as
+        # for a refused latch going off (test_wp2_core MicOffTests). Without the capsule the main
+        # window keeps the controller's own words, which tell the two apart: what is checked here.
+        core.prefs_set({'overlay': {'enabled': False}})
         core.controller.command('arm')
         wait_for(lambda: core.controller.phase == 'idle')
         return core
@@ -260,7 +267,9 @@ class LatchDesyncTests(CoreCase):
         core = self.armed_core()
         for code in (0x74, 0x00):
             core.on_hid(event(code))
-        wait_for(lambda: OTHER_DEVICE_NOTICE in self.notices())
+        # 0.12: refused on the capsule like any other press ('notice' only without the capsule).
+        wait_for(lambda: [r['reason'] for r in self.refusals()] == ['engine_busy'])
+        self.assertEqual(self.refusals()[0]['title'], '另一台设备正在说话')
         for code in (0x75, 0x00):
             core.on_hid(event(code))
         time.sleep(.15)
@@ -289,7 +298,7 @@ class LatchDesyncTests(CoreCase):
         wait_for(lambda: core.controller.phase == 'processing')
         core.on_hid(event(0x7a))
         core.on_hid(event(0x00))
-        wait_for(lambda: BUSY_NOTICE in self.notices())
+        wait_for(lambda: [r['reason'] for r in self.refusals()] == ['processing'])  # 0.12: on the capsule
         self.backend.incoming.put({'type': 'result', 'text': '好'})
         wait_for(lambda: core.controller.phase == 'idle')
         core.on_hid(event(0x7b))  # switches off the microphone that refused 7a latched on
@@ -391,7 +400,7 @@ class StallWatchTests(unittest.TestCase):
         capture = audio.AudioCapture(lambda pcm: None, lambda message: None)
         with patch('bridge.audio.find_device', side_effect=OSError(122, 'insufficient buffer')):
             capture._check_present()  # no raise
-        with patch('bridge.audio.find_device', side_effect=RuntimeError('未连接所选设备：倍思')):
+        with patch('bridge.audio.find_device', side_effect=RuntimeError('未连接所选设备：BS-OH085')):
             with self.assertRaisesRegex(RuntimeError, '未连接'):
                 capture._check_present()
         parented = audio.AudioCapture(lambda pcm: None, lambda message: None,

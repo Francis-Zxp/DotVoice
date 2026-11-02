@@ -3,6 +3,7 @@ from pathlib import Path
 
 from bridge.controller import Controller
 from bridge.core import Core
+from bridge.elevation_maintenance import install_maintenance
 
 try:
     from .test_bridge import FakeBackend, FakeCapture
@@ -65,6 +66,11 @@ def make_core(base, backend=None, controller=None, events=None, sounds=None,
                 sound_player=lambda path: sounds.append(path.stem), controller_factory=factory,
                 device_tree=device_tree or FakeTree(), engine_factory=engine_factory,
                 probe_factory=probe_factory, update_factory=lambda *args: None)
+    # As core_main.py wires it: every action passes the maintenance gate. 0.14.0 tested a core
+    # without it, and the gate dropped the automatic arms' epoch (a TypeError at every start).
+    # A test's own stand-in controller lacks the reservation the gate wraps.
+    if isinstance(core.controller, Controller):
+        install_maintenance(core.methods(), core)
     # The fake player only records the cue name. Rendering each WAV in pure Python
     # costs seconds on a busy machine and ran on the controller thread, which made
     # 2-second waits in session tests flaky; render() itself is covered by SoundTests.

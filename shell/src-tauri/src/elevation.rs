@@ -1,65 +1,46 @@
-//! 兼容管理员权限窗口 (Settings → 通用, prefs `general.run_elevated`).
-//!
-//! Windows drops synthetic input aimed at an elevated window (UIPI): a non-elevated
-//! DotVoice cannot click, scroll or type into, say, 红果短剧 inside the elevated Androws.exe.
-//! The core notices and says so (bridge/elevation.py); this module lets DotVoice itself run
-//! as administrator, only when the user turns the setting on:
-//!
-//! * On: one UAC prompt runs `DotVoice.exe --elevation-task create <sid>` elevated, which
-//!   registers the logon task "DotVoice (管理员)" (RunLevel highest, this user only) that
-//!   starts `DotVoice.exe --hidden --elevated-task`. This instance then quits gracefully and
-//!   a small relauncher (`--relaunch <pid> task-show`) starts the task once it is gone - a
-//!   task the user registered runs elevated without any prompt, now and at every logon.
-//! * Off: the task is deleted (through the elevated helper when this instance is not
-//!   elevated) and an elevated instance restarts at medium integrity through explorer.exe.
-//! * A later start from a shortcut (medium integrity) while the task exists hands over to
-//!   the task the same way, so DotVoice never runs half-elevated while the setting is on.
-//!   The task's own start (`--elevated-task`) and the relauncher's fallback (`--no-elevate`)
-//!   never hand over again: no loops.
-//!
-//! DotVoice has no other autostart (no Run key, no Startup shortcut; README: 默认不开机自启),
-//! so this task is the only one; installer/uninstall.ps1 deletes it.
-//!
-//! Single instance: an elevated instance would never hear a second, non-elevated start
-//! (UIPI drops its WM_COPYDATA), so [`accept_handover`] lets exactly that message through
-//! to the single-instance plugin's window. The plugin itself cannot even tell that such a
-//! start is the second one (the elevated instance's mutex denies it access), so
-//! [`forward_to_running`] sends that message before the plugin runs. schtasks.exe and the
-//! helpers run without a console window; no PowerShell is involved.
+//! Administrator task consent and medium desktop-token launches. The UI never hands over.
 
 use serde_json::{json, Value};
 use std::ffi::c_void;
-use std::fs::OpenOptions;
-use std::io::Write;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::ptr::{null, null_mut};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{atomic::{AtomicBool, Ordering}, OnceLock};
+use std::time::{Duration, Instant};
+#[cfg(test)]
+use std::time::{SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_CANCELLED, HANDLE, HWND, WAIT_OBJECT_0,
 };
+#[cfg(test)]
 use windows_sys::Win32::Globalization::{MultiByteToWideChar, WideCharToMultiByte, CP_OEMCP};
-use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+use windows_sys::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSidToSidW};
 use windows_sys::Win32::Security::{
-    GetTokenInformation, TokenElevation, TokenElevationType, TokenElevationTypeLimited, TokenUser,
-    TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE, TOKEN_QUERY, TOKEN_USER,
+    DuplicateTokenEx, GetTokenInformation, SecurityImpersonation, SetTokenInformation, TokenElevation, TokenElevationType, TokenElevationTypeLimited,
+    TokenOwner, TokenPrimary, TokenUser, TokenIntegrityLevel, TokenSessionId, TOKEN_MANDATORY_LABEL, GetSidSubAuthority, GetSidSubAuthorityCount, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION,
+    TOKEN_ELEVATION_TYPE, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
-use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows_sys::Win32::System::SystemInformation::{GetSystemDirectoryW, GetWindowsDirectoryW};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, GetExitCodeProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
-    WaitForSingleObject, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SYNCHRONIZE,
+    CreateProcessWithTokenW, GetCurrentProcess, GetExitCodeProcess, GetProcessId, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
+    WaitForSingleObject, CREATE_UNICODE_ENVIRONMENT, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, PROCESS_INFORMATION, STARTUPINFOW,
 };
 use windows_sys::Win32::UI::Shell::{
     ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, ChangeWindowMessageFilterEx, FindWindowW, GetWindowThreadProcessId, SendMessageTimeoutW,
-    MSGFLT_ALLOW, SMTO_ABORTIFHUNG, SW_HIDE, WM_COPYDATA,
+    AllowSetForegroundWindow, GetShellWindow, GetWindowThreadProcessId, SW_HIDE,
+    MessageBoxW, MB_OK, MB_ICONERROR,
 };
+
+#[link(name = "userenv")]
+extern "system" {
+    fn CreateEnvironmentBlock(environment: *mut *mut c_void, token: HANDLE, inherit: i32) -> i32;
+    fn DestroyEnvironmentBlock(environment: *const c_void) -> i32;
+}
 
 pub const TASK_NAME: &str = "DotVoice (管理员)";
 /// The task's own start: elevated by the task, never handed over again.
@@ -68,18 +49,14 @@ pub const FROM_TASK: &str = "--elevated-task";
 pub const NO_ELEVATE: &str = "--no-elevate";
 pub const HIDDEN: &str = "--hidden";
 const HELPER: &str = "--elevation-task";
+const CONSENT: &str = "--elevation-consent";
 const RELAUNCH: &str = "--relaunch";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// How long the relauncher waits for the old instance (its core may take 45 s to let go).
 const OLD_INSTANCE_WAIT: Duration = Duration::from_secs(90);
 /// How long a UAC prompt may stay open.
 const UAC_WAIT: Duration = Duration::from_secs(300);
-/// "Show the window once": the task always starts --hidden; a restart the user asked for
-/// leaves this marker so the elevated instance comes up with its window.
-const SHOW_MARKER: &str = "DotVoice-show-on-elevated-start";
-const MARKER_FRESH_SECS: u64 = 120;
-/// tauri-plugin-single-instance's WM_COPYDATA tag (WMCOPYDATA_SINGLE_INSTANCE_DATA).
-const SINGLE_INSTANCE_DATA: usize = 1542;
+static TASK_EXISTS: OnceLock<AtomicBool> = OnceLock::new();
 
 // Helper exit codes (the elevated helper reports through its exit code only).
 const EXIT_OK: i32 = 0;
@@ -105,37 +82,31 @@ pub enum TaskState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Startup {
-    Stay,
-    HandOver { show: bool },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Relaunch {
-    /// Start the elevated logon task (show: with its window).
-    Task { show: bool },
-    /// Start DotVoice again at medium integrity.
-    Normal,
-}
+pub enum Relaunch { Normal }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TaskOp {
     Create,
+    Refresh,
     Delete,
+    Uninstall,
 }
 
 impl TaskOp {
     fn word(self) -> &'static str {
         match self {
             TaskOp::Create => "create",
+            TaskOp::Refresh => "refresh",
             TaskOp::Delete => "delete",
+            TaskOp::Uninstall => "uninstall",
         }
     }
 }
 
 // -- pure parts (unit-tested) ---------------------------------------------------------
 
-pub fn xml_escape(text: &str) -> String {
+#[cfg(test)]
+fn xml_escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
@@ -150,13 +121,15 @@ pub fn xml_escape(text: &str) -> String {
     out
 }
 
+#[cfg(test)]
 fn xml_unescape(text: &str) -> String {
     text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
 }
 
 /// The logon task. Battery and time limits are off (a laptop on battery, a PC up for
 /// weeks); priority 4 is a normal process (the scheduler's default 7 is below normal).
-pub fn task_xml(exe: &Path, sid: &str) -> String {
+#[cfg(test)]
+fn task_xml(exe: &Path, sid: &str) -> String {
     let command = xml_escape(&exe.to_string_lossy());
     let folder = xml_escape(&exe.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default());
     let sid = xml_escape(sid);
@@ -217,7 +190,8 @@ pub fn task_xml(exe: &Path, sid: &str) -> String {
 }
 
 /// schtasks /XML wants UTF-16 (little endian, with a byte order mark).
-pub fn utf16_file(text: &str) -> Vec<u8> {
+#[cfg(test)]
+fn utf16_file(text: &str) -> Vec<u8> {
     let mut bytes = vec![0xFF, 0xFE];
     for unit in text.encode_utf16() {
         bytes.extend_from_slice(&unit.to_le_bytes());
@@ -225,6 +199,7 @@ pub fn utf16_file(text: &str) -> Vec<u8> {
     bytes
 }
 
+#[cfg(test)]
 fn element(xml: &str, name: &str) -> Option<String> {
     let open = format!("<{name}>");
     let close = format!("</{name}>");
@@ -234,7 +209,8 @@ fn element(xml: &str, name: &str) -> Option<String> {
 }
 
 /// The task's program (`<Command>`), as `schtasks /Query /XML` prints it.
-pub fn task_command(xml: &str) -> Option<String> {
+#[cfg(test)]
+fn task_command(xml: &str) -> Option<String> {
     element(xml, "Command").map(|c| c.trim_matches('"').to_string()).filter(|c| !c.is_empty())
 }
 
@@ -244,7 +220,8 @@ pub fn same_path(a: &str, b: &Path) -> bool {
 }
 
 /// What the query printed (None: no such task) says about this DotVoice.exe.
-pub fn classify(xml: Option<&str>, exe: &Path) -> TaskState {
+#[cfg(test)]
+fn classify(xml: Option<&str>, exe: &Path) -> TaskState {
     match xml.and_then(task_command) {
         None => TaskState::Missing,
         Some(command) if same_path(&command, exe) => TaskState::Ours,
@@ -255,7 +232,8 @@ pub fn classify(xml: Option<&str>, exe: &Path) -> TaskState {
 /// As [`classify`], for a query printed through a code page that turns what it cannot show
 /// into '?' (an English system, a Chinese user name): `lossy` makes the same trip with this
 /// exe's path. '?' is never part of a real path.
-pub fn classify_printed(xml: Option<&str>, exe: &Path, lossy: impl Fn(&str) -> String) -> TaskState {
+#[cfg(test)]
+fn classify_printed(xml: Option<&str>, exe: &Path, lossy: impl Fn(&str) -> String) -> TaskState {
     match classify(xml, exe) {
         TaskState::Other(command) if command.contains('?') && same_path(&command, Path::new(&lossy(&exe.to_string_lossy()))) => {
             TaskState::Ours
@@ -266,17 +244,56 @@ pub fn classify_printed(xml: Option<&str>, exe: &Path, lossy: impl Fn(&str) -> S
 
 /// Should a fresh, first instance hand over to the elevated task? `task` (a schtasks
 /// query, ~60 ms) runs only for an administrator account that is not elevated yet.
-pub fn startup(token: Token, args: &[String], task: impl FnOnce() -> TaskState) -> Startup {
-    if token.elevated || !token.can_elevate {
-        return Startup::Stay;
+#[cfg(test)]
+fn classify_installations(xml: Option<&str>, exe: &Path, protected: Option<&Path>, source: Option<&Path>) -> TaskState {
+    for candidate in [Some(exe), protected, source].into_iter().flatten() {
+        if classify_printed(xml, candidate, oem_lossy) == TaskState::Ours { return TaskState::Ours; }
     }
-    if args.iter().any(|a| a == FROM_TASK || a == NO_ELEVATE || a == "--smoke") {
-        return Startup::Stay;
+    classify_printed(xml, exe, oem_lossy)
+}
+
+fn relaunch_uses_medium(elevated: bool) -> bool { elevated }
+
+fn medium_environment(token: HANDLE, create: impl FnOnce(HANDLE, bool) -> Result<Vec<u16>, AdminError>) -> Result<Vec<u16>, AdminError> {
+    let block = create(token, false)?;
+    let mut environment = Vec::with_capacity(block.len());
+    for entry in block.split(|unit| *unit == 0).take_while(|entry| !entry.is_empty()) {
+        let name = entry.split(|unit| *unit == b'=' as u16).next().unwrap_or_default();
+        if String::from_utf16_lossy(name).to_ascii_uppercase().starts_with("WEBVIEW2") { continue; }
+        environment.extend_from_slice(entry);
+        environment.push(0);
     }
-    match task() {
-        TaskState::Ours => Startup::HandOver { show: !args.iter().any(|a| a == HIDDEN) },
-        _ => Startup::Stay,
+    if environment.is_empty() { environment.push(0); }
+    environment.push(0);
+    Ok(environment)
+}
+
+fn create_user_environment(token: HANDLE, inherit: bool) -> Result<Vec<u16>, AdminError> {
+    struct Environment(*mut c_void);
+    impl Drop for Environment {
+        fn drop(&mut self) {
+            if !self.0.is_null() { unsafe { DestroyEnvironmentBlock(self.0); } }
+        }
     }
+    unsafe {
+        let mut environment = Environment(null_mut());
+        if CreateEnvironmentBlock(&mut environment.0, token, i32::from(inherit)) == 0 {
+            return Err(AdminError::Failed("无法读取普通权限用户环境，请从普通权限快捷方式重新打开点声".into()));
+        }
+        let units = environment.0 as *const u16;
+        let mut len = 0;
+        while *units.add(len) != 0 || *units.add(len + 1) != 0 { len += 1; }
+        Ok(std::slice::from_raw_parts(units, len + 2).to_vec())
+    }
+}
+
+fn automatic_elevation_allowed_with(args: impl IntoIterator<Item = impl AsRef<str>>) -> bool {
+    !args.into_iter().any(|arg| arg.as_ref() == NO_ELEVATE)
+}
+
+/// Recovery starts must keep their opt-out through core retries and reconciliation.
+pub fn automatic_elevation_allowed() -> bool {
+    automatic_elevation_allowed_with(std::env::args())
 }
 
 /// One Windows command-line argument (CommandLineToArgvW rules), for ShellExecute.
@@ -311,23 +328,16 @@ pub fn helper_params(op: TaskOp, sid: &str) -> String {
     [HELPER, op.word(), sid].iter().map(|a| quote_arg(a)).collect::<Vec<_>>().join(" ")
 }
 
-pub fn relaunch_args(pid: u32, how: Relaunch) -> Vec<String> {
-    let word = match how {
-        Relaunch::Task { show: true } => "task-show",
-        Relaunch::Task { show: false } => "task",
-        Relaunch::Normal => "normal",
-    };
-    vec![RELAUNCH.into(), pid.to_string(), word.into()]
-}
-
-/// The single-instance plugin's hand-over text: "cwd|arg0|arg1…", NUL-terminated.
-pub fn handover_payload(cwd: &str, args: &[String]) -> String {
-    format!("{cwd}|{}\0", args.join("|"))
+pub fn relaunch_args(pid: u32, _how: Relaunch) -> Vec<String> {
+    vec![RELAUNCH.into(), pid.to_string(), "normal".into()]
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Helper {
     Task(TaskOp, String),
+    /// The elevated app's window owns the UAC prompt: a windowless helper's prompt only flashes
+    /// in the taskbar.
+    Consent(TaskOp, String, isize),
     Relaunch(u32, Relaunch),
 }
 
@@ -335,20 +345,21 @@ pub enum Helper {
 /// that never becomes an app instance. Anything else (or malformed) is a normal start.
 pub fn parse_helper(args: &[String]) -> Option<Helper> {
     match args.get(1).map(String::as_str)? {
-        HELPER => {
+        HELPER | CONSENT => {
             let op = match args.get(2).map(String::as_str)? {
                 "create" => TaskOp::Create,
+                "refresh" => TaskOp::Refresh,
                 "delete" => TaskOp::Delete,
+                "uninstall" => TaskOp::Uninstall,
                 _ => return None,
             };
             let sid = args.get(3)?;
-            sid.starts_with("S-1-").then(|| Helper::Task(op, sid.clone()))
+            let owner = args.get(4).and_then(|hwnd| hwnd.parse::<isize>().ok()).unwrap_or(0);
+            sid.starts_with("S-1-").then(|| if args[1] == CONSENT { Helper::Consent(op, sid.clone(), owner) } else { Helper::Task(op, sid.clone()) })
         }
         RELAUNCH => {
             let pid = args.get(2)?.parse::<u32>().ok().filter(|p| *p != 0)?;
             let how = match args.get(3).map(String::as_str)? {
-                "task" => Relaunch::Task { show: false },
-                "task-show" => Relaunch::Task { show: true },
                 "normal" => Relaunch::Normal,
                 _ => return None,
             };
@@ -358,11 +369,6 @@ pub fn parse_helper(args: &[String]) -> Option<Helper> {
     }
 }
 
-pub fn marker_fresh(written: u64, now: u64) -> bool {
-    written <= now + 5 && now - written.min(now) <= MARKER_FRESH_SECS
-}
-
-/// The user-facing reason an elevated helper run failed.
 pub fn helper_error(op: TaskOp, code: u32) -> String {
     match code as i32 {
         EXIT_OTHER_ACCOUNT => "管理员确认用的是另一个 Windows 账户，设置未更改；请用当前账户确认（当前账户需要是管理员）".into(),
@@ -387,6 +393,7 @@ fn wide_os(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
 }
 
+#[cfg(test)]
 fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
@@ -420,6 +427,45 @@ pub fn token() -> Token {
     }
 }
 
+pub fn admin_default_owner() -> bool {
+    unsafe {
+        let mut handle = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut handle) == 0 { return false; }
+        let mut needed = 0;
+        GetTokenInformation(handle, TokenOwner, null_mut(), 0, &mut needed);
+        let mut buffer = vec![0usize; (needed as usize).div_ceil(std::mem::size_of::<usize>())];
+        let got = GetTokenInformation(handle, TokenOwner, buffer.as_mut_ptr() as _, needed, &mut needed);
+        CloseHandle(handle);
+        if got == 0 || buffer.is_empty() { return false; }
+        let owner = &*(buffer.as_ptr() as *const TOKEN_OWNER);
+        let mut text = null_mut();
+        if ConvertSidToStringSidW(owner.Owner, &mut text) == 0 { return false; }
+        let len = (0..).take_while(|&i| *text.add(i) != 0).count();
+        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+        LocalFree(text as _);
+        matches!(sid.as_str(), "S-1-5-32-544" | "S-1-5-18")
+    }
+}
+
+pub fn show_error(title: &str, message: &str) {
+    unsafe { MessageBoxW(null_mut(), wide(message).as_ptr(), wide(title).as_ptr(), MB_OK | MB_ICONERROR); }
+}
+
+pub fn set_admin_default_owner() {
+    if admin_default_owner() { return; }
+    unsafe {
+        let mut handle = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_ADJUST_DEFAULT, &mut handle) == 0 { return; }
+        let mut sid = null_mut();
+        if ConvertStringSidToSidW(wide("S-1-5-32-544").as_ptr(), &mut sid) != 0 {
+            let owner = TOKEN_OWNER { Owner: sid };
+            SetTokenInformation(handle, TokenOwner, &owner as *const _ as _, std::mem::size_of::<TOKEN_OWNER>() as u32);
+            LocalFree(sid as _);
+        }
+        CloseHandle(handle);
+    }
+}
+
 /// This process's user SID ("S-1-5-21-…").
 pub fn current_user_sid() -> Option<String> {
     unsafe {
@@ -427,12 +473,18 @@ pub fn current_user_sid() -> Option<String> {
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut handle) == 0 {
             return None;
         }
+        let sid = token_user_sid(handle);
+        CloseHandle(handle);
+        sid
+    }
+}
+
+fn token_user_sid(handle: HANDLE) -> Option<String> {
+    unsafe {
         let mut size = 0u32;
         GetTokenInformation(handle, TokenUser, null_mut(), 0, &mut size);
         let mut buffer = vec![0u64; (size as usize).div_ceil(8).max(1)];
-        let ok = GetTokenInformation(handle, TokenUser, buffer.as_mut_ptr() as *mut c_void, size, &mut size);
-        CloseHandle(handle);
-        if ok == 0 {
+        if GetTokenInformation(handle, TokenUser, buffer.as_mut_ptr() as *mut c_void, size, &mut size) == 0 {
             return None;
         }
         let user = &*(buffer.as_ptr() as *const TOKEN_USER);
@@ -447,7 +499,7 @@ pub fn current_user_sid() -> Option<String> {
     }
 }
 
-fn windows_folder(system: bool) -> PathBuf {
+pub fn windows_folder(system: bool) -> PathBuf {
     let mut buffer = [0u16; 512];
     let len = unsafe {
         if system {
@@ -457,7 +509,7 @@ fn windows_folder(system: bool) -> PathBuf {
         }
     } as usize;
     if len == 0 || len >= buffer.len() {
-        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let root = r"\\?\GLOBALROOT\SystemRoot";
         return if system { PathBuf::from(root).join("System32") } else { PathBuf::from(root) };
     }
     PathBuf::from(String::from_utf16_lossy(&buffer[..len]))
@@ -467,10 +519,12 @@ fn windows_folder(system: bool) -> PathBuf {
 fn schtasks() -> Command {
     let mut command = Command::new(windows_folder(true).join("schtasks.exe"));
     command.creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null()).stderr(Stdio::null());
+    crate::protected::sanitize_command(&mut command);
     command
 }
 
 /// schtasks prints in the console (OEM) code page: GBK on a Chinese system.
+#[cfg(test)]
 fn decode_oem(bytes: &[u8]) -> String {
     if bytes.starts_with(&[0xFF, 0xFE]) {
         let units: Vec<u16> = bytes[2..].chunks_exact(2).map(|p| u16::from_le_bytes([p[0], p[1]])).collect();
@@ -491,6 +545,7 @@ fn decode_oem(bytes: &[u8]) -> String {
 }
 
 /// `text` after a trip through the OEM code page, as schtasks prints it.
+#[cfg(test)]
 fn oem_lossy(text: &str) -> String {
     let units: Vec<u16> = text.encode_utf16().collect();
     if units.is_empty() || units.len() > i32::MAX as usize {
@@ -511,12 +566,22 @@ pub fn exe() -> Option<PathBuf> {
     std::env::current_exe().ok()
 }
 
-/// Does the task exist, and for this DotVoice.exe? (Read-only; ~60 ms.)
+/// Share one cheap registration query across startup and core retries.
+pub fn task_exists() -> bool {
+    cached_task_exists(&TASK_EXISTS, || schtasks().args(["/Query", "/TN", TASK_NAME]).stdout(Stdio::null()).status().is_ok_and(|status| status.success()))
+}
+
+fn cached_task_exists(cache: &OnceLock<AtomicBool>, query: impl FnOnce() -> bool) -> bool {
+    cache.get_or_init(|| AtomicBool::new(query())).load(Ordering::SeqCst)
+}
+
+/// Does a safe, enabled headless-agent task exist? No payload or source hashing.
 pub fn query_task() -> TaskState {
-    let Some(exe) = exe() else { return TaskState::Missing };
-    let output = schtasks().args(["/Query", "/TN", TASK_NAME, "/XML"]).stdout(Stdio::piped()).output();
-    match output {
-        Ok(out) if out.status.success() => classify_printed(Some(&decode_oem(&out.stdout)), &exe, oem_lossy),
+    let copy = crate::protected::quick_status();
+    match copy["task"].as_str() {
+        Some("ours") if crate::protected::task_can_start(&copy) => TaskState::Ours,
+        Some("ours") => TaskState::Other(copy["task_path"].as_str().unwrap_or("管理员副本或任务权限校验失败").to_string()),
+        Some("other") => TaskState::Other(copy["task_path"].as_str().unwrap_or("权限不安全或属于其他副本").to_string()),
         _ => TaskState::Missing,
     }
 }
@@ -529,56 +594,8 @@ fn run_schtasks(args: &[&str]) -> Result<(), i32> {
     }
 }
 
-/// Register the task (elevated only). The XML goes to %SystemRoot%\Temp under a fresh
-/// name: a file an elevated process creates there belongs to the Administrators group,
-/// so a non-elevated process cannot swap in its own command before schtasks reads it.
-/// (The user's %TEMP% is only the fallback.) The command is always this DotVoice.exe.
-fn create_task(sid: &str) -> Result<(), i32> {
-    let exe = exe().ok_or(EXIT_FAILED)?;
-    let bytes = utf16_file(&task_xml(&exe, sid));
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
-    let name = format!("dotvoice-task-{}-{nanos}.xml", std::process::id());
-    for folder in [windows_folder(false).join("Temp"), std::env::temp_dir()] {
-        let path = folder.join(&name);
-        // create_new: never write into (or later delete) a file someone else put there.
-        let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(&path) else { continue };
-        let written = file.write_all(&bytes).and_then(|_| file.sync_all());
-        drop(file);
-        if written.is_err() {
-            let _ = std::fs::remove_file(&path);
-            continue;
-        }
-        let text = path.to_string_lossy().into_owned();
-        let result = run_schtasks(&["/Create", "/TN", TASK_NAME, "/XML", text.as_str(), "/F"]).map_err(|c| EXIT_SCHTASKS + c);
-        let _ = std::fs::remove_file(&path);
-        return result;
-    }
-    Err(EXIT_FAILED)
-}
-
-fn delete_task() -> Result<(), i32> {
-    run_schtasks(&["/Delete", "/TN", TASK_NAME, "/F"]).map_err(|c| EXIT_SCHTASKS + c)
-}
-
 fn run_task() -> Result<(), i32> {
     run_schtasks(&["/Run", "/TN", TASK_NAME]).map_err(|c| EXIT_SCHTASKS + c)
-}
-
-fn marker_path() -> PathBuf {
-    std::env::temp_dir().join(SHOW_MARKER)
-}
-
-fn write_show_marker() {
-    let _ = std::fs::write(marker_path(), now_secs().to_string());
-}
-
-/// Once, at startup of a `--hidden` instance: did a restart the user asked for leave the
-/// "show the window" marker? (It is removed either way.)
-pub fn take_show_marker() -> bool {
-    let path = marker_path();
-    let Ok(text) = std::fs::read_to_string(&path) else { return false };
-    let _ = std::fs::remove_file(&path);
-    text.trim().parse::<u64>().map(|written| marker_fresh(written, now_secs())).unwrap_or(false)
 }
 
 /// Wait for the old instance to be gone (its single-instance lock with it). A pid that
@@ -592,8 +609,8 @@ fn wait_for_exit(pid: u32, wait: Duration) -> bool {
         let mut buffer = [0u16; 1024];
         let mut len = buffer.len() as u32;
         let named = QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, buffer.as_mut_ptr(), &mut len) != 0;
-        let ours = !named
-            || exe().map_or(true, |exe| same_path(&String::from_utf16_lossy(&buffer[..len as usize]), &exe));
+        let ours = !named || [exe(), crate::protected::root().map(|p|p.join("DotVoice.exe")), crate::protected::source_root().map(|p|p.join("DotVoice.exe"))].into_iter().flatten()
+            .any(|exe|same_path(&String::from_utf16_lossy(&buffer[..len as usize]), &exe));
         let done = !ours
             || WaitForSingleObject(handle, wait.as_millis().min(u32::MAX as u128 - 1) as u32) == WAIT_OBJECT_0;
         CloseHandle(handle);
@@ -601,41 +618,45 @@ fn wait_for_exit(pid: u32, wait: Duration) -> bool {
     }
 }
 
-fn start_plain(args: &[&str]) -> bool {
-    let Some(exe) = exe() else { return false };
-    Command::new(exe).args(args).creation_flags(CREATE_NO_WINDOW).spawn().is_ok()
+fn start_plain(exe: &Path, args: &[String]) -> bool {
+    let mut command = Command::new(exe);
+    if token().elevated { crate::protected::sanitize_command(&mut command); }
+    command.args(args).creation_flags(CREATE_NO_WINDOW).spawn().is_ok()
 }
 
 /// A medium-integrity start from an elevated process: explorer.exe hands the launch to
 /// the running (non-elevated) shell. It shows the main window (no arguments get through).
 fn start_unelevated() -> bool {
-    let Some(exe) = exe() else { return false };
+    let Some(exe) = crate::protected::source_root().map(|p| p.join("DotVoice.exe")).filter(|p| p.is_file()).or_else(exe) else { return false };
     if !token().elevated {
-        return start_plain(&[]);
+        return start_plain(&exe, &[]);
     }
     Command::new(windows_folder(false).join("explorer.exe")).arg(&exe).spawn().is_ok()
 }
 
-fn run_relaunch(pid: u32, how: Relaunch) -> i32 {
-    if !wait_for_exit(pid, OLD_INSTANCE_WAIT) {
-        return EXIT_FAILED; // a hung instance: never start a second one next to it
-    }
-    match how {
-        Relaunch::Task { show } => {
-            if show {
-                write_show_marker();
-            }
-            if run_task().is_ok() {
-                return EXIT_OK;
-            }
-            // The task would not start: never leave the user without DotVoice.
-            let _ = std::fs::remove_file(marker_path());
-            if start_plain(&[NO_ELEVATE]) { EXIT_OK } else { EXIT_FAILED }
-        }
-        Relaunch::Normal => {
-            if start_unelevated() { EXIT_OK } else { EXIT_FAILED }
-        }
-    }
+fn source_exe_with(root: Option<PathBuf>, is_file: impl FnOnce(&Path) -> bool) -> Result<PathBuf, AdminError> {
+    root.map(|root| root.join("DotVoice.exe")).filter(|path| is_file(path))
+        .ok_or_else(|| AdminError::Failed("找不到点声的普通安装副本，请先重新安装点声".into()))
+}
+
+fn source_exe() -> Result<PathBuf, AdminError> {
+    source_exe_with(crate::protected::source_root(), Path::is_file)
+}
+
+fn run_relaunch(pid: u32, _how: Relaunch) -> i32 {
+    if !wait_for_exit(pid, OLD_INSTANCE_WAIT) { return EXIT_FAILED; }
+    if start_unelevated() { EXIT_OK } else { EXIT_FAILED }
+}
+
+/// Every /Run is checked at the point of use (`copy` is a Quick taken just now); old
+/// WebView tasks are never started.
+pub fn start_agent_task(copy: &serde_json::Value) -> Result<(), String> {
+    start_agent_task_with(copy, run_task)
+}
+
+fn start_agent_task_with(copy: &Value, run: impl FnOnce() -> Result<(), i32>) -> Result<(), String> {
+    if !crate::protected::task_can_start(copy) { return Err("管理员组件需要更新，点声已使用普通模式，请重新加固。".into()); }
+    run().map_err(|code|format!("管理员核心启动失败（代码 {code}），点声已使用普通模式。"))
 }
 
 fn run_task_helper(op: TaskOp, sid: &str) -> i32 {
@@ -647,11 +668,14 @@ fn run_task_helper(op: TaskOp, sid: &str) -> i32 {
         Some(_) => return EXIT_OTHER_ACCOUNT, // UAC used another administrator's credentials
         None => return EXIT_FAILED,
     }
-    let result = match op {
-        TaskOp::Create => create_task(sid),
-        TaskOp::Delete => delete_task(),
-    };
-    result.err().unwrap_or(EXIT_OK)
+    let action = match op { TaskOp::Create => "Enable", TaskOp::Refresh => "Refresh", TaskOp::Delete | TaskOp::Uninstall => "Remove" };
+    match crate::protected::run_script(action, sid) {
+        Ok(_) => EXIT_OK,
+        Err(error) => {
+            show_error("点声 · 管理员副本", &error);
+            EXIT_FAILED
+        }
+    }
 }
 
 /// main(): run a helper (and exit with its code) instead of the app, if asked to.
@@ -659,22 +683,124 @@ pub fn run_helper() -> Option<i32> {
     let args: Vec<String> = std::env::args().collect();
     Some(match parse_helper(&args)? {
         Helper::Task(op, sid) => run_task_helper(op, &sid),
+        Helper::Consent(op, sid, owner) => match run_as_admin(&helper_params(op, &sid), owner) {
+            Ok(code) => code as i32,
+            Err(AdminError::Cancelled) => ERROR_CANCELLED as i32,
+            Err(_) => EXIT_FAILED,
+        },
         Helper::Relaunch(pid, how) => run_relaunch(pid, how),
     })
 }
 
-/// Start the relauncher for this process (it waits until we are gone).
+/// An already elevated app uses its linked medium token so each copy replacement
+/// still has a real Windows consent prompt, rather than silently inheriting elevation.
+fn run_with_consent(op: TaskOp, sid: &str, owner: isize) -> Result<u32, AdminError> {
+    if !token().elevated { return run_as_admin(&helper_params(op, sid), owner); }
+    // A helper under Program Files is mistaken for a second protected main instance.
+    let exe = source_exe()?;
+    let handle = start_medium(&exe, &[CONSENT.into(), op.word().into(), sid.into(), owner.to_string()])?;
+    unsafe {
+        // The helper starts from the Secondary Logon service, not from this foreground app.
+        AllowSetForegroundWindow(GetProcessId(handle));
+        let waited = WaitForSingleObject(handle, UAC_WAIT.as_millis() as u32);
+        let mut code = 1;
+        let got = GetExitCodeProcess(handle, &mut code);
+        CloseHandle(handle);
+        if waited != WAIT_OBJECT_0 || got == 0 { return Err(AdminError::Failed("管理员确认未完成".into())); }
+        if code == ERROR_CANCELLED { return Err(AdminError::Cancelled); }
+        Ok(code)
+    }
+}
+
+/// Whether a token is elevated; None when Windows will not say.
+fn token_elevated(handle: HANDLE) -> Option<bool> {
+    let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    let mut size = 0u32;
+    let ok = unsafe { GetTokenInformation(handle, TokenElevation, &mut elevation as *mut _ as *mut c_void, std::mem::size_of::<TOKEN_ELEVATION>() as u32, &mut size) };
+    (ok != 0).then_some(elevation.TokenIsElevated != 0)
+}
+
+/// The desktop shell's token as a primary token: this account's own non-elevated token, which an
+/// elevated process can start a medium-integrity one with. The linked token cannot: without
+/// SeTcbPrivilege Windows hands out only an identification token (DuplicateTokenEx: error 1346),
+/// so up to 0.14.1 every update from an elevated copy failed before its UAC prompt.
+pub fn shell_token() -> Result<HANDLE, AdminError> {
+    let refused = || AdminError::Failed("无法请求新的管理员确认：没有找到当前账户的 Windows 桌面（资源管理器），设置未更改".into());
+    unsafe {
+        let shell = GetShellWindow();
+        let mut pid = 0u32;
+        if shell.is_null() || GetWindowThreadProcessId(shell, &mut pid) == 0 || pid == 0 { return Err(refused()); }
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() { return Err(refused()); }
+        let mut token = null_mut();
+        let opened = OpenProcessToken(process, TOKEN_QUERY | TOKEN_DUPLICATE, &mut token);
+        CloseHandle(process);
+        if opened == 0 { return Err(refused()); }
+        // Only this account's own desktop, and not an elevated one: that would skip the UAC prompt.
+        let own = matches!((token_user_sid(token), current_user_sid()), (Some(shell), Some(own)) if shell.eq_ignore_ascii_case(&own));
+        let mut primary = null_mut();
+        let duplicated = own && token_elevated(token) == Some(false) && medium_desktop_token(token)
+            && DuplicateTokenEx(token, TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID, null(), SecurityImpersonation, TokenPrimary, &mut primary) != 0;
+        CloseHandle(token);
+        if duplicated { Ok(primary) } else { Err(refused()) }
+    }
+}
+
+pub fn start_medium(exe: &Path, args: &[String]) -> Result<HANDLE, AdminError> {
+    let token = shell_token()?;
+    unsafe {
+        // The protected parent's cache and temporary folders are not writable at medium integrity.
+        let environment = match medium_environment(token, create_user_environment) {
+            Ok(environment) => environment,
+            Err(error) => { CloseHandle(token); return Err(error); }
+        };
+        let line = std::iter::once(quote_arg(&exe.to_string_lossy())).chain(args.iter().map(|arg|quote_arg(arg))).collect::<Vec<_>>().join(" ");
+        let mut line = wide(&line);
+        let mut startup: STARTUPINFOW = std::mem::zeroed();
+        startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        let mut process: PROCESS_INFORMATION = std::mem::zeroed();
+        let launched = CreateProcessWithTokenW(token, 0, wide_os(&exe).as_ptr(), line.as_mut_ptr(), CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, environment.as_ptr() as *const c_void, wide_os(&windows_folder(true)).as_ptr(), &startup, &mut process);
+        let error = GetLastError();
+        CloseHandle(token);
+        if launched == 0 {
+            return Err(AdminError::Failed(format!("无法以普通权限请求新的管理员确认（Windows 错误 {error}），设置未更改")));
+        }
+        CloseHandle(process.hThread);
+        Ok(process.hProcess)
+    }
+}
+
+/// Used only when a second ordinary start arrives during explicit exit.
 pub fn spawn_relauncher(how: Relaunch) -> Result<(), String> {
-    let exe = exe().ok_or("找不到点声程序路径")?;
-    Command::new(exe)
-        .args(relaunch_args(unsafe { GetCurrentProcessId() }, how))
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("无法安排点声重启：{e}"))
+    let program = crate::protected::source_root().map(|p|p.join("DotVoice.exe")).filter(|p|p.is_file()).or_else(exe).ok_or("找不到点声程序路径")?;
+    let args = relaunch_args(std::process::id(), how);
+    if relaunch_uses_medium(token().elevated) {
+        let handle = start_medium(&program, &args).map_err(|_| "无法安排普通权限重启".to_string())?;
+        unsafe { CloseHandle(handle); }
+        return Ok(());
+    }
+    Command::new(program).args(args).creation_flags(CREATE_NO_WINDOW).spawn().map(|_|()).map_err(|e|e.to_string())
+}
+
+/// A real desktop primary token must have exactly Medium IL and this session.
+fn medium_desktop_token(handle: HANDLE) -> bool {
+    unsafe {
+        let mut length = 0;
+        GetTokenInformation(handle, TokenIntegrityLevel, null_mut(), 0, &mut length);
+        let mut buffer = vec![0usize; (length as usize + 7) / 8];
+        if length == 0 || GetTokenInformation(handle, TokenIntegrityLevel, buffer.as_mut_ptr() as _, length, &mut length) == 0 { return false; }
+        let label = &*(buffer.as_ptr() as *const TOKEN_MANDATORY_LABEL);
+        let count = *GetSidSubAuthorityCount(label.Label.Sid);
+        if count == 0 || *GetSidSubAuthority(label.Label.Sid, (count - 1) as u32) != 0x2000 {return false;}
+        let mut session = 0u32;
+        if GetTokenInformation(handle, TokenSessionId, &mut session as *mut _ as _, 4, &mut length) == 0 {return false;}
+        let mut own_session = 0u32;
+        let mut own = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut own) == 0 { return false; }
+        let queried = GetTokenInformation(own, TokenSessionId, &mut own_session as *mut _ as _, 4, &mut length);
+        CloseHandle(own);
+        queried != 0 && session == own_session
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -686,7 +812,7 @@ pub enum AdminError {
 /// Run this DotVoice.exe elevated with `params` (one UAC prompt, owned by `owner` so it
 /// comes to the front) and wait for its exit code. Blocking: call off the main thread.
 fn run_as_admin(params: &str, owner: isize) -> Result<u32, AdminError> {
-    let exe = exe().ok_or_else(|| AdminError::Failed("找不到点声程序路径".into()))?;
+    let exe = source_exe()?;
     let file = wide_os(&exe);
     let params = wide(params);
     let verb = wide("runas");
@@ -731,109 +857,196 @@ fn run_as_admin(params: &str, owner: isize) -> Result<u32, AdminError> {
 pub fn change_task(op: TaskOp, owner: isize) -> Result<(), String> {
     let token = token();
     let sid = current_user_sid().ok_or("无法读取当前 Windows 账户")?;
-    if token.elevated {
-        let result = match op {
-            TaskOp::Create => create_task(&sid),
-            TaskOp::Delete => delete_task(),
-        };
-        return result.map_err(|code| helper_error(op, code as u32));
-    }
-    if op == TaskOp::Delete {
-        // A task this user registered may be deletable without a prompt; try that first.
-        if delete_task().is_ok() || query_task() == TaskState::Missing {
-            return Ok(());
-        }
-    }
     if !token.can_elevate {
         return Err("当前 Windows 账户不是管理员，无法以管理员身份运行点声".into());
     }
-    match run_as_admin(&helper_params(op, &sid), owner) {
-        Ok(0) => Ok(()),
+    match run_with_consent(op, &sid, owner) {
+        Ok(0) => {
+            let exists = matches!(op, TaskOp::Create | TaskOp::Refresh);
+            TASK_EXISTS.get_or_init(|| AtomicBool::new(exists)).store(exists, Ordering::SeqCst);
+            Ok(())
+        }
         Ok(code) => Err(helper_error(op, code)),
-        Err(AdminError::Cancelled) => Err("已取消：没有获得管理员确认，设置未更改".into()),
+        Err(AdminError::Cancelled) => Err(if op == TaskOp::Refresh { CANCELLED_REFRESH.into() } else { CANCELLED.into() }),
         Err(AdminError::Failed(message)) => Err(message),
     }
 }
 
+const CANCELLED: &str = "已取消：没有获得管理员确认，设置未更改";
+const CANCELLED_REFRESH: &str = "已取消管理员确认，点声继续以普通模式运行";
+
+/// Whether [`change_task`] failed because the user said no at the UAC prompt.
+pub fn cancelled(error: &str) -> bool { error == CANCELLED || error == CANCELLED_REFRESH }
+
 /// For the settings page: whether DotVoice runs elevated, could, and what the task says.
 pub fn status(smoke: bool) -> Value {
-    let token = token();
-    let task = if smoke { TaskState::Missing } else { query_task() };
-    let (task_word, task_path) = match &task {
-        TaskState::Missing => ("missing", Value::Null),
-        TaskState::Ours => ("ours", Value::Null),
-        TaskState::Other(path) => ("other", Value::String(path.clone())),
-    };
-    json!({
+    let mut result = status_with(token(), smoke, || crate::protected::in_use(false), crate::protected::copy_status);
+    let (connected, error) = crate::core_client::agent_status();
+    result["agent_connected"] = json!(connected);
+    result["agent_error"] = json!(error);
+    result
+}
+
+/// Source hashing for update offers waits until the core has settled after startup.
+pub fn refresh_status(core: &crate::core_client::CoreClient) -> Option<Value> {
+    refresh_status_with(
+        || (core.quitting.load(Ordering::SeqCst), core.ready.lock().unwrap().is_some()),
+        Instant::now,
+        || std::thread::sleep(Duration::from_millis(250)),
+        || status(false),
+    )
+}
+
+fn refresh_status_with(
+    mut state: impl FnMut() -> (bool, bool),
+    mut now: impl FnMut() -> Instant,
+    mut wait: impl FnMut(),
+    check: impl FnOnce() -> Value,
+) -> Option<Value> {
+    let mut ready_since = None;
+    loop {
+        let (quitting, ready) = state();
+        if quitting { return None; }
+        let current = now();
+        if !ready { ready_since = None; }
+        else if current.duration_since(*ready_since.get_or_insert(current)) >= Duration::from_secs(20) { return Some(check()); }
+        wait();
+    }
+}
+
+fn status_with(token: Token, smoke: bool, used: impl FnOnce() -> bool, check: impl FnOnce() -> Value) -> Value {
+    let mut result = if smoke || !used() { json!({"task":"missing", "task_path":null,"protection":"none", "pin":"missing", "refresh_available":false, "ui_failed":false, "ui_error":null}) } else { check() };
+    let base = json!({
         "elevated": token.elevated,
         "available": token.can_elevate && !smoke,
-        "task": task_word,
-        "task_path": task_path,
         "smoke": smoke,
-    })
-}
-
-/// An elevated instance: let a second, non-elevated start's hand-over message (the
-/// single-instance plugin's WM_COPYDATA, window "{identifier}-siw") through UIPI, so a
-/// click on the desktop shortcut still brings this window up. Nothing else is allowed in.
-pub fn accept_handover(identifier: &str) {
-    if !token().elevated {
-        return;
-    }
-    let class = wide(&format!("{identifier}-sic"));
-    let title = wide(&format!("{identifier}-siw"));
-    unsafe {
-        let hwnd = FindWindowW(class.as_ptr(), title.as_ptr());
-        if hwnd.is_null() {
-            return;
-        }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, &mut pid);
-        if pid == GetCurrentProcessId() {
-            ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, null_mut());
-        }
-    }
-}
-
-/// A non-elevated start while an elevated DotVoice runs: the plugin's CreateMutexW on the
-/// elevated instance's "{identifier}-sim" fails with access denied instead of "already
-/// exists", so it would take this start for the first one (a dead shortcut click, or a
-/// second shell). Send the plugin's own hand-over (what [`accept_handover`] lets through)
-/// and report whether another instance's window was there. Call before the plugin creates
-/// this process's window; true means: exit now.
-pub fn forward_to_running(identifier: &str) -> bool {
-    let class = wide(&format!("{identifier}-sic"));
-    let title = wide(&format!("{identifier}-siw"));
-    unsafe {
-        let hwnd = FindWindowW(class.as_ptr(), title.as_ptr());
-        if hwnd.is_null() {
-            return false;
-        }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, &mut pid);
-        if pid == 0 || pid == GetCurrentProcessId() {
-            return false;
-        }
-        // Lets the running instance bring its window to the front.
-        AllowSetForegroundWindow(pid);
-        let cwd = std::env::current_dir().unwrap_or_default();
-        let args: Vec<String> = std::env::args().collect();
-        let data = handover_payload(cwd.to_str().unwrap_or_default(), &args);
-        let cds = COPYDATASTRUCT {
-            dwData: SINGLE_INSTANCE_DATA,
-            cbData: data.len() as u32,
-            lpData: data.as_ptr() as *mut c_void,
-        };
-        // Even unanswered (hung, or the message refused): never start a second one next to it.
-        let mut answer = 0usize;
-        SendMessageTimeoutW(hwnd, WM_COPYDATA, 0, &cds as *const _ as isize, SMTO_ABORTIFHUNG, 3000, &mut answer);
-        true
-    }
+    });
+    if let (Some(result), Some(base)) = (result.as_object_mut(), base.as_object()) { result.extend(base.clone()); }
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn running_a_task_reuses_the_quick_gate_and_never_starts_old_or_unsafe_copies() {
+        let valid = json!({"quick":true,"task_exists":true,"task_ours":true,"task_secure":true,"task_enabled":true,"pin_ok":true,"agent_capable":true,"agent_protocol":1});
+        let mut runs = 0;
+        start_agent_task_with(&valid, || { runs += 1; Ok(()) }).unwrap();
+        assert_eq!(runs, 1, "one Quick result authorizes one /Run without another status query");
+        for field in ["task_exists", "task_ours", "task_secure", "task_enabled", "pin_ok", "agent_capable", "agent_protocol"] {
+            let mut invalid = valid.clone(); invalid.as_object_mut().unwrap().remove(field);
+            assert!(start_agent_task_with(&invalid, || panic!("invalid {field} must not run a task")).is_err());
+        }
+        assert!(start_agent_task_with(&json!({"pin_ok":true,"legacy_task":true}), || panic!("an old WebView copy must not run")).is_err());
+        assert!(start_agent_task_with(&valid, || Err(5)).unwrap_err().contains("代码 5"));
+    }
+
+    #[test]
+    fn automatic_refresh_waits_twenty_continuously_ready_seconds_and_aborts_on_exit() {
+        use std::cell::Cell;
+        let start = Instant::now();
+        let tick = Cell::new(0u64);
+        let mut checks = 0;
+        let result = refresh_status_with(
+            || (false, tick.get() >= 2 && tick.get() != 10),
+            || start + Duration::from_secs(tick.get()),
+            || tick.set(tick.get() + 1),
+            || { checks += 1; json!({"full_status":true}) },
+        );
+        assert_eq!(result, Some(json!({"full_status":true})));
+        assert_eq!(tick.get(), 31, "a core restart resets the settling period");
+        assert_eq!(checks, 1);
+
+        tick.set(0);
+        assert_eq!(refresh_status_with(
+            || (tick.get() == 5, true),
+            || start + Duration::from_secs(tick.get()),
+            || tick.set(tick.get() + 1),
+            || panic!("quitting must not start full Status"),
+        ), None);
+        assert_eq!(tick.get(), 5);
+    }
+
+    #[test]
+    fn settings_status_skips_verification_when_elevation_is_unused() {
+        for can_elevate in [false, true] {
+            let mut checks = 0;
+            let result = status_with(Token { elevated: false, can_elevate }, false, || false, || {
+                checks += 1;
+                json!({"task":"missing", "protection":"none"})
+            });
+            assert_eq!(checks, 0, "opening Settings must not start PowerShell or hash payloads");
+            assert_eq!(result, json!({"task":"missing", "task_path":null, "protection":"none", "pin":"missing", "refresh_available":false, "ui_failed":false, "ui_error":null, "elevated":false, "available":can_elevate, "smoke":false}));
+        }
+        let result = status_with(Token { elevated: false, can_elevate: true }, false, || true, || json!({"task":"ours", "protection":"legacy"}));
+        assert_eq!(result["task"], "ours", "used features retain full task/protection status");
+        assert_eq!(result["protection"], "legacy");
+        let smoke = status_with(Token { elevated: false, can_elevate: true }, true, || panic!("smoke must not query tasks"), || panic!("smoke must not verify"));
+        assert_eq!(smoke["available"], false);
+        assert_eq!(smoke["ui_failed"], false);
+        assert_eq!(smoke["ui_error"], Value::Null);
+    }
+
+    #[test]
+    fn only_the_users_own_no_at_the_uac_prompt_counts_as_declined() {
+        assert!(cancelled(CANCELLED) && cancelled(CANCELLED_REFRESH));
+        assert!(!cancelled("无法以普通权限请求新的管理员确认（Windows 错误 1346），设置未更改"));
+        assert!(!cancelled("管理员副本操作失败：Windows 程序文件目录权限不安全，无法创建管理员副本。"));
+    }
+
+    #[test]
+    fn a_linked_token_cannot_become_a_primary_token() {
+        // Why start_medium uses the desktop shell's token: without SeTcbPrivilege (which the app never
+        // holds, elevated or not) the linked token is an identification token that starts no process.
+        use windows_sys::Win32::Security::{TokenLinkedToken, TOKEN_LINKED_TOKEN};
+        unsafe {
+            let mut own = null_mut();
+            assert_ne!(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut own), 0);
+            let mut linked = TOKEN_LINKED_TOKEN { LinkedToken: null_mut() };
+            let mut size = 0;
+            let got = GetTokenInformation(own, TokenLinkedToken, &mut linked as *mut _ as *mut c_void, std::mem::size_of::<TOKEN_LINKED_TOKEN>() as u32, &mut size);
+            CloseHandle(own);
+            if got == 0 { return; } // no split token (UAC off): nothing to show
+            let mut primary = null_mut();
+            let duplicated = DuplicateTokenEx(linked.LinkedToken, TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY, null(), SecurityImpersonation, TokenPrimary, &mut primary);
+            let error = GetLastError();
+            CloseHandle(linked.LinkedToken);
+            if duplicated != 0 { CloseHandle(primary); }
+            assert_eq!((duplicated, error), (0, 1346), "ERROR_BAD_IMPERSONATION_LEVEL");
+        }
+    }
+
+    #[test]
+    fn the_shell_token_is_this_accounts_own_non_elevated_primary_token() {
+        use windows_sys::Win32::Security::{TokenType, TOKEN_TYPE};
+        if unsafe { GetShellWindow() }.is_null() { return; } // no desktop (a service session)
+        let token = shell_token().expect("the desktop shell's token");
+        let mut kind: TOKEN_TYPE = 0;
+        let mut size = 0u32;
+        let typed = unsafe { GetTokenInformation(token, TokenType, &mut kind as *mut _ as *mut c_void, std::mem::size_of::<TOKEN_TYPE>() as u32, &mut size) };
+        let (user, elevated) = (token_user_sid(token), token_elevated(token));
+        assert!(medium_desktop_token(token), "the real shell token has Medium IL and this session");
+        unsafe { CloseHandle(token); }
+        assert!(typed != 0 && kind == TokenPrimary, "a primary token starts a process");
+        assert!(user.is_some() && user == current_user_sid());
+        assert_eq!(elevated, Some(false), "the UAC prompt must still appear");
+    }
+
+    #[test]
+    fn task_presence_is_reused_across_startup_and_core_retries() {
+        for present in [false, true] {
+            let cache = OnceLock::new();
+            let mut queries = 0;
+            for _ in 0..5 {
+                assert_eq!(cached_task_exists(&cache, || { queries += 1; present }), present);
+            }
+            assert_eq!(queries, 1, "setup, core creation, reconciliation and retries share one task query");
+            cache.get().unwrap().store(!present, Ordering::SeqCst);
+            assert_eq!(cached_task_exists(&cache, || panic!("a committed task change updates the cache")), !present);
+        }
+    }
 
     const SID: &str = "S-1-5-21-2817847997-3205930499-1521930722-1001";
 
@@ -909,21 +1122,39 @@ mod tests {
     }
 
     #[test]
-    fn only_a_non_elevated_administrator_start_with_our_task_hands_over() {
-        let admin = Token { elevated: false, can_elevate: true };
-        let ours = || TaskState::Ours;
-        assert_eq!(startup(admin, &args(&["DotVoice.exe"]), ours), Startup::HandOver { show: true });
-        assert_eq!(startup(admin, &args(&["DotVoice.exe", "--hidden"]), ours), Startup::HandOver { show: false });
-        // The task's own start and the relauncher's fallback never hand over again (no loop).
-        assert_eq!(startup(admin, &args(&["DotVoice.exe", "--hidden", FROM_TASK]), ours), Startup::Stay);
-        assert_eq!(startup(admin, &args(&["DotVoice.exe", NO_ELEVATE]), ours), Startup::Stay);
-        assert_eq!(startup(admin, &args(&["DotVoice.exe", "--smoke"]), ours), Startup::Stay);
-        assert_eq!(startup(admin, &args(&["DotVoice.exe"]), || TaskState::Missing), Startup::Stay);
-        assert_eq!(startup(admin, &args(&["DotVoice.exe"]), || TaskState::Other("D:\\x.exe".into())), Startup::Stay);
-        // Already elevated, or a standard account: the task is never even queried.
-        let never = || -> TaskState { panic!("queried") };
-        assert_eq!(startup(Token { elevated: true, can_elevate: true }, &args(&["DotVoice.exe"]), never), Startup::Stay);
-        assert_eq!(startup(Token { elevated: false, can_elevate: false }, &args(&["DotVoice.exe"]), never), Startup::Stay);
+    fn no_elevate_disables_every_automatic_retry_for_the_process() {
+        let recovery = args(&["DotVoice.exe", NO_ELEVATE, HIDDEN]);
+        for _ in 0..5 {
+            assert!(!automatic_elevation_allowed_with(&recovery));
+        }
+        assert!(automatic_elevation_allowed_with(args(&["DotVoice.exe"])));
+        assert!(automatic_elevation_allowed_with(args(&["DotVoice.exe", "--no-elevate-other"])));
+    }
+
+    #[test]
+    fn fallback_waits_for_the_real_old_process_to_exit() {
+        assert!(!wait_for_exit(std::process::id(), Duration::ZERO), "a live old instance must keep its replacement waiting");
+        assert!(wait_for_exit(0, Duration::ZERO), "an absent old instance permits recovery");
+    }
+
+    #[test]
+    fn consent_and_admin_helpers_resolve_the_same_existing_source_exe() {
+        let source = std::env::temp_dir().join(format!("dotvoice-consent-source-{}-{}", std::process::id(), now_secs()));
+        std::fs::create_dir(&source).unwrap();
+        let exe = source.join("DotVoice.exe");
+        let missing = source_exe_with(Some(source.clone()), Path::is_file).unwrap_err();
+        assert_eq!(missing, AdminError::Failed("找不到点声的普通安装副本，请先重新安装点声".into()));
+        std::fs::write(&exe, b"source-path-test-only").unwrap();
+        assert_eq!(source_exe_with(Some(source.clone()), Path::is_file).unwrap(), exe);
+        assert!(source_exe_with(None, |_| panic!("no root: no path to inspect")).is_err());
+        std::fs::remove_file(&exe).unwrap();
+        std::fs::remove_dir(&source).unwrap();
+        let embedded = include_str!("elevation.rs");
+        let consent = embedded.split("fn run_with_consent(").nth(1).unwrap().split("/// Whether a token").next().unwrap();
+        let admin = embedded.split("fn run_as_admin(").nth(1).unwrap().split("///").next().unwrap();
+        assert!(consent.contains("let exe = source_exe()?;"));
+        assert!(admin.contains("let exe = source_exe()?;"));
+        assert!(!consent.contains("let exe = exe()"), "a protected-path consent helper deadlocks maintenance");
     }
 
     #[test]
@@ -935,18 +1166,54 @@ mod tests {
         assert_eq!(quote_arg(r#"say "hi""#), r#""say \"hi\"""#);
         assert_eq!(helper_params(TaskOp::Create, SID), format!("--elevation-task create {SID}"));
         assert_eq!(helper_params(TaskOp::Delete, SID), format!("--elevation-task delete {SID}"));
-        assert_eq!(relaunch_args(42, Relaunch::Task { show: true }), args(&["--relaunch", "42", "task-show"]));
         assert_eq!(relaunch_args(42, Relaunch::Normal), args(&["--relaunch", "42", "normal"]));
     }
 
     #[test]
-    fn the_hand_over_matches_what_the_single_instance_plugin_parses() {
-        // The plugin reads a C string, splits on '|': the first part is the cwd, the rest args.
-        let payload = handover_payload(r"C:\Users\张三", &args(&[r"C:\Program Files\DotVoice\DotVoice.exe", "--hidden"]));
-        assert_eq!(payload, "C:\\Users\\张三|C:\\Program Files\\DotVoice\\DotVoice.exe|--hidden\0");
-        assert_eq!(payload.matches('\0').count(), 1);
-        // No running instance (no plugin window under that name): start normally.
-        assert!(!forward_to_running("app.dotvoice.test-no-such-instance"));
+    fn protected_and_per_user_instances_recognise_the_same_task() {
+        let source = Path::new(r"C:\Users\A\AppData\Local\Programs\DotVoice\DotVoice.exe");
+        let protected = Path::new(r"C:\Program Files\DotVoice\DotVoice.exe");
+        assert_eq!(classify_installations(Some(&task_xml(protected, SID)), source, Some(protected), Some(source)), TaskState::Ours);
+        assert_eq!(classify_installations(Some(&task_xml(source, SID)), protected, Some(protected), Some(source)), TaskState::Ours);
+        assert!(matches!(classify_installations(Some(&task_xml(Path::new(r"C:\Unknown\DotVoice.exe"), SID)), source, Some(protected), Some(source)), TaskState::Other(_)));
+    }
+
+    #[test]
+    fn an_elevated_relauncher_cannot_inherit_high_integrity_into_the_source_copy() {
+        assert!(relaunch_uses_medium(true), "source executable must run with the linked medium token");
+        assert!(!relaunch_uses_medium(false));
+    }
+
+    #[test]
+    fn medium_relaunch_uses_the_linked_users_temp_instead_of_the_elevated_environment() {
+        let linked = 42usize as HANDLE;
+        let inherited = "TEMP=C:\\Program Files\\DotVoice\\Temp\0TMP=C:\\Program Files\\DotVoice\\Temp\0WEBVIEW2_USER_DATA_FOLDER=C:\\Program Files\\DotVoice\\WebView2\0\0";
+        let user = "LOCALAPPDATA=C:\\Users\\张三\\AppData\\Local\0TEMP=C:\\Users\\张三\\AppData\\Local\\Temp\0TMP=D:\\UserTemp\0\0";
+        let block = medium_environment(linked, |token, inherit| {
+            assert_eq!(token, linked, "build the environment for the linked medium token");
+            Ok(if inherit { inherited } else { user }.encode_utf16().collect())
+        }).unwrap();
+        assert_eq!(String::from_utf16(&block).unwrap(), user);
+    }
+
+    #[test]
+    fn medium_relaunch_drops_webview_overrides_and_preserves_unicode_user_variables() {
+        let user = "=C:=C:\\Users\\张三\0Path=C:\\Windows\\System32\0TEMP=D:\\张三\\Temp\0TMP=D:\\张三\\Temp\0WEBVIEW2_BROWSER_EXECUTABLE_FOLDER=C:\\Program Files\\EdgeWebView\0webview2_user_data_folder=C:\\Program Files\\DotVoice\\WebView2\0WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--user-data-dir=protected\0\0";
+        let block = medium_environment(null_mut(), |_, _| Ok(user.encode_utf16().collect())).unwrap();
+        let expected = "=C:=C:\\Users\\张三\0Path=C:\\Windows\\System32\0TEMP=D:\\张三\\Temp\0TMP=D:\\张三\\Temp\0\0";
+        assert_eq!(String::from_utf16(&block).unwrap(), expected);
+        assert!(medium_environment(null_mut(), |_, _| Err(AdminError::Failed("mock error".into()))).is_err());
+        assert_eq!(medium_environment(null_mut(), |_, _| Ok(vec![0, 0])).unwrap(), vec![0, 0]);
+    }
+
+    #[test]
+    fn refresh_and_medium_consent_helpers_have_explicit_operations() {
+        assert_eq!(parse_helper(&args(&["DotVoice.exe", HELPER, "refresh", SID])), Some(Helper::Task(TaskOp::Refresh, SID.into())));
+        assert_eq!(parse_helper(&args(&["DotVoice.exe", CONSENT, "refresh", SID])), Some(Helper::Consent(TaskOp::Refresh, SID.into(), 0)));
+        assert_eq!(parse_helper(&args(&["DotVoice.exe", CONSENT, "create", SID, "132456"])), Some(Helper::Consent(TaskOp::Create, SID.into(), 132456)));
+        assert_eq!(parse_helper(&args(&["DotVoice.exe", CONSENT, "create", SID, "not-a-window"])), Some(Helper::Consent(TaskOp::Create, SID.into(), 0)));
+        assert_eq!(parse_helper(&args(&["DotVoice.exe", CONSENT, "remove-all", SID])), None);
+        assert_eq!(parse_helper(&args(&["DotVoice.exe", HELPER, "uninstall", SID])), Some(Helper::Task(TaskOp::Uninstall, SID.into())));
     }
 
     #[test]
@@ -954,8 +1221,6 @@ mod tests {
         let exe = "DotVoice.exe";
         assert_eq!(parse_helper(&args(&[exe, "--elevation-task", "create", SID])), Some(Helper::Task(TaskOp::Create, SID.into())));
         assert_eq!(parse_helper(&args(&[exe, "--elevation-task", "delete", SID])), Some(Helper::Task(TaskOp::Delete, SID.into())));
-        assert_eq!(parse_helper(&args(&[exe, "--relaunch", "1234", "task"])), Some(Helper::Relaunch(1234, Relaunch::Task { show: false })));
-        assert_eq!(parse_helper(&args(&[exe, "--relaunch", "1234", "task-show"])), Some(Helper::Relaunch(1234, Relaunch::Task { show: true })));
         assert_eq!(parse_helper(&args(&[exe, "--relaunch", "1234", "normal"])), Some(Helper::Relaunch(1234, Relaunch::Normal)));
         for bad in [
             vec![exe],
@@ -969,14 +1234,6 @@ mod tests {
         ] {
             assert_eq!(parse_helper(&args(&bad)), None, "{bad:?}");
         }
-    }
-
-    #[test]
-    fn the_show_marker_is_only_fresh_briefly() {
-        assert!(marker_fresh(1000, 1000));
-        assert!(marker_fresh(1000, 1000 + MARKER_FRESH_SECS));
-        assert!(!marker_fresh(1000, 1001 + MARKER_FRESH_SECS));
-        assert!(!marker_fresh(5000, 1000), "a marker from the future (clock change) is not trusted");
     }
 
     #[test]

@@ -13,7 +13,7 @@ CUES = ('armed.wav', 'stop.wav', 'tool.wav')
 PROTECTED = (
     'prefs.json', 'prefs-backup.json', 'smoke-prefs.json', 'bindings.json', 'bindings-pv60.json',
     'usage.json', 'usage-pv60.json', 'smoke-usage.json', 'instances.json', 'secrets.json',
-    'status.json', 'devices.json', 'key-log.txt', 'sound-log.txt', 'openless-live-text.json',
+    'status.json', 'devices.json', 'key-log.txt', 'pv60-trace.txt', 'sound-log.txt', 'openless-live-text.json',
     'cursor-hidden', 'tray-error.log', 'key-probe-20261004-030713.jsonl', 'smoke-capsule.bmp.txt',
     'notes/2026-10-14.md', 'notes/trash/old.md', 'smoke-notes/a.md', 'diagnostics/last.wav',
     'smoke/runtime/ui-smoke.json', 'smoke/runtime/smoke-capsule-1-chip.bmp', 'smoke/runtime/core.log',

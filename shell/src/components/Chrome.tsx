@@ -4,13 +4,14 @@ import {
   AlertTriangle, BatteryMedium, CheckCircle2, Copy, Info, Keyboard, Mic, Minus, NotebookPen, Presentation, RotateCcw,
   Settings2, Sparkles, Square, Usb, X,
 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { inTauri, isMock, shell } from '../lib/bridge';
-import { roster, TIDEPOOL_BATTERY_NOTE, type RosterItem } from '../lib/devices';
+import { micPhase, roster, TIDEPOOL_BATTERY_NOTE, type RosterItem } from '../lib/devices';
 import { phaseLabel } from '../lib/format';
 import { act, dismissReminder, MODE_INFO, useStore } from '../lib/store';
 import type { Mode } from '../lib/types';
-import { Battery, spring, Tip } from './ui';
+import { Battery, LensThumb, LiquidSurface, spring, StateMark, Tip, useReducedMotion } from './ui';
+import { LENS } from '../lib/liquidGlass';
 
 export type Page = 'voice' | 'notes' | 'devices' | 'battery' | 'settings';
 
@@ -39,21 +40,23 @@ export function useRoster(includeAbsent = false): RosterItem[] {
 export function ModeSwitch() {
   const mode = useStore((s) => s.mode);
   const pending = useStore((s) => s.pendingMode);
+  const host = useRef<HTMLDivElement>(null), reduced = useReducedMotion();
   return (
-    <div className="mode-switch" role="group" aria-label="模式">
+    <div ref={host} className="mode-switch" role="group" aria-label="模式">
       {(['input', 'notes', 'present'] as Mode[]).map((value) => {
         const Icon = MODE_ICON[value];
         const active = mode === value;
         return (
           <button key={value} aria-pressed={active} className={`mode-${value}`} title={MODE_INFO[value].hint}
             onClick={() => (!active || pending) && act('set_mode', { value, source: 'ui' })}>
-            {active && <motion.span layoutId="mode-thumb" className="liquid absolute inset-0 rounded-full" transition={spring.snappy} />}
+            {active && <motion.span layoutId="mode-thumb" className="liquid legacy-thumb absolute inset-0 rounded-full" transition={spring.snappy} />}
             <Icon size={15} className="relative" />
             <span className="relative">{MODE_INFO[value].label}</span>
             {pending === value && <span className="pending-dot relative" title="本段结束后切换" />}
           </button>
         );
       })}
+      <LensThumb host={host} index={(['input', 'notes', 'present'] as Mode[]).indexOf(mode)} lens={LENS.thumb} reduced={reduced} />
     </div>
   );
 }
@@ -61,18 +64,22 @@ export function ModeSwitch() {
 export function StatusPill() {
   const phase = useStore((s) => s.state.phase);
   const whisper = useStore((s) => !!s.state.whisper);
+  const mic = useStore((s) => micPhase(s.state));
+  const tail = useStore((s) => !!s.state.tail);
   const online = ['idle', 'starting', 'recording', 'processing'].includes(phase);
+  // A PV60 microphone still opening is not listening yet (a grey ring, never the green "ready"
+  // dot); the tail is the last words coming in - also after a stop pressed before it went live.
+  const label = phase === 'recording' && tail ? '正在收尾' : mic ? '开麦中' : phaseLabel[phase] ?? phase;
   return (
-    <span className="chip status-pill no-drag" role="status" aria-live="polite" data-phase={phase}>
-      <i className={`dot ${phase === 'recording' ? 'live' : ''}`} data-on={online && phase !== 'recording'}
-        data-tone={phase === 'error' ? 'bad' : undefined} />
+    <LiquidSurface as="span" lens={LENS.pill26} className="chip status-pill no-drag" role="status" aria-live="polite" data-phase={phase} data-mic={mic ?? undefined}>
+      <StateMark state={phase === 'recording' && !mic ? 'recording' : mic ? 'starting' : phase === 'error' ? 'error' : online ? 'ready' : 'connected'} />
       <AnimatePresence mode="popLayout" initial={false}>
-        <motion.span key={phase} initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -6 }} transition={{ duration: .18 }}>
-          {phaseLabel[phase] ?? phase}
+        <motion.span key={label} initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -6 }} transition={{ duration: .18 }}>
+          {label}
         </motion.span>
       </AnimatePresence>
       {whisper && phase === 'recording' && <span className="whisper-tag"><Sparkles size={11} />气声</span>}
-    </span>
+    </LiquidSurface>
   );
 }
 
@@ -111,64 +118,63 @@ export function TitleBar() {
 }
 
 export function Sidebar({ page, onPage }: { page: Page; onPage: (page: Page) => void }) {
+  const host = useRef<HTMLElement>(null), reduced = useReducedMotion();
   return (
-    <nav className="sidebar" aria-label="主导航">
+    <nav ref={host} className="sidebar" aria-label="主导航">
       {PAGES.map(({ id, label, icon: Icon }, index) => (
         <button key={id} className="nav-item" aria-current={page === id ? 'page' : undefined} onClick={() => onPage(id)}
           title={`${label}（Ctrl+${index + 1}）`}>
-          {page === id && <motion.span layoutId="nav-thumb" className="nav-thumb" transition={spring.snappy} />}
+          {page === id && <motion.span layoutId="nav-thumb" className="nav-thumb legacy-thumb" transition={spring.snappy} />}
           <Icon size={17} className="relative" />
           <span className="relative">{label}</span>
           <kbd className="nav-kbd relative">Ctrl {index + 1}</kbd>
         </button>
       ))}
-      <div className="mt-auto">
-        <DeviceDock onOpen={() => onPage('devices')} />
-      </div>
+      <LensThumb host={host} index={PAGES.findIndex(({ id }) => id === page)} lens={LENS.nav} reduced={reduced} className="nav-lens" />
+      <DeviceDock onOpen={() => onPage('devices')} />
     </nav>
   );
 }
 
-/* Every pen that is plugged in (each with its own battery) and Tidepool when it
-   is online. Rows appear only for detected devices. */
+/* What is glanced at before speaking - which devices are plugged in, each battery, whether the
+   engine answers - in the same place on every page. Only present devices: the devices page keeps
+   the absent ones. A click opens it. */
 function DeviceDock({ onOpen }: { onOpen: () => void }) {
   const items = useRoster();
   const phase = useStore((s) => s.state.phase);
-  const mode = useStore((s) => s.mode);
   const engine = useStore((s) => s.engine);
   const online = ['idle', 'starting', 'recording', 'processing'].includes(phase);
   const openless = engine.kind === 'openless';
   const link = online ? (openless ? '已连接' : '就绪') : phase === 'error' ? '异常' : openless ? '未连接' : '已暂停';
   return (
-    <div className={`dock glass mode-${mode}`}>
-      <div className="dock-head">
+    <div className="dock">
+      <button className="dock-head" onClick={onOpen} title="打开设备页">
         <span>设备</span>
         <span className="num">{items.length ? `${items.length} 台在线` : ''}</span>
-      </div>
+      </button>
       <div className="flex flex-col">
         <AnimatePresence initial={false}>
           {items.map((item) => (
-            <motion.button key={item.key} layout="position" className="dock-row" data-dock-row={item.key} onClick={onOpen}
-              aria-label={`${item.name}，${item.status}，电量${item.battery == null ? (item.kind === 'tidepool' ? `未上报：${TIDEPOOL_BATTERY_NOTE}` : '未知') : item.battery + '%'}`}
+            <motion.button key={item.key} layout="position" className="dock-row" data-dock-row={item.key} data-state={item.state} onClick={onOpen}
+              title={item.state === 'attention' ? [item.status, item.detail].filter(Boolean).join('：') : `${item.name} · ${item.status}`}
+              aria-label={`${item.name}，${item.status}${item.detail ? `（${item.detail}）` : ''}，电量${item.battery == null ? (item.kind === 'tidepool' ? `未上报：${TIDEPOOL_BATTERY_NOTE}` : '未知') : `${item.estimate ? '约 ' : ''}${item.battery}%${item.estimate ? '（按电压估算）' : ''}`}`}
               initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: 'auto' }} exit={{ opacity: 0, height: 0 }} transition={spring.soft}>
               <span className="dock-row-in">
-                <i className={`dot ${item.state === 'recording' ? 'live' : ''}`} data-on={item.state === 'ready' || item.state === 'connected'} />
+                <StateMark state={item.state} />
                 <span className="min-w-0 flex-1 truncate text-left">{item.name}</span>
                 {item.kind === 'tidepool' && item.battery == null
                   ? <Tip text={TIDEPOOL_BATTERY_NOTE}><span className="dock-na">未上报</span></Tip>
-                  : <Battery percent={item.battery} />}
+                  : <Battery percent={item.battery} estimate={item.estimate} stale={item.stale} compact />}
               </span>
             </motion.button>
           ))}
         </AnimatePresence>
         {items.length === 0 && <button className="dock-empty" onClick={onOpen}>插入接收器后显示</button>}
       </div>
-      <div className="dock-foot">
-        <span className="flex min-w-0 items-center gap-1.5" data-engine-status title={`语音引擎：${engine.label}`}>
-          <i className="dot" data-on={online} data-tone={phase === 'error' ? 'bad' : undefined} />
-          <span className="truncate">{engine.label} {link}</span>
-        </span>
-        <span className="mode-text font-semibold">{MODE_INFO[mode].label}</span>
+      <div className="dock-foot" data-engine-status title={`语音引擎：${engine.label}`}>
+        <i className="dot" data-on={online} data-tone={phase === 'error' ? 'bad' : undefined} />
+        <span className="min-w-0 truncate">{engine.label}</span>
+        <span className="ml-auto shrink-0">{link}</span>
       </div>
     </div>
   );
@@ -179,15 +185,15 @@ const TONE_ICON = { success: CheckCircle2, error: AlertTriangle, info: Info } as
 export function Toasts() {
   const notices = useStore((s) => s.notices);
   const dismiss = useStore((s) => s.dismiss);
-  const reduced = useStore((s) => !!s.prefs?.appearance.reduced_motion);
+  const reduced = useReducedMotion();
   return (
     <div className="toasts" aria-live="polite">
       <AnimatePresence>
         {notices.map((n) => {
           const Icon = TONE_ICON[n.tone];
           return (
-            <motion.div key={n.id} layout initial={{ opacity: 0, y: 18, scale: .94 }} animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={{ opacity: 0, y: 6, scale: .96, transition: { duration: .16 } }} transition={spring.soft}
+            <LiquidSurface key={n.id} lens={LENS.toast} layout initial={reduced ? { opacity: 0 } : { y: 18, scale: .94 }} animate={reduced ? { opacity: 1 } : { y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: 6, scale: .96, transition: { duration: .16 } }} transition={reduced ? { duration: .18 } : spring.soft}
               className="toast" data-tone={n.tone} role="status">
               <Icon size={16} className="toast-ico" />
               <span className="min-w-0 flex-1">{n.text}</span>
@@ -196,7 +202,7 @@ export function Toasts() {
               )}
               <button className="btn btn-ghost btn-sm btn-icon" aria-label="关闭提示" onClick={() => dismiss(n.id)}><X size={14} /></button>
               {!reduced && <motion.i className="toast-timer" initial={{ scaleX: 1 }} animate={{ scaleX: 0 }} transition={{ duration: n.ttl / 1000, ease: 'linear' }} />}
-            </motion.div>
+            </LiquidSurface>
           );
         })}
       </AnimatePresence>
@@ -223,15 +229,30 @@ export function ReminderBanner() {
   );
 }
 
+/* The core is not running: why, and a restart. A restart that fails says why here (the core
+   cannot be found or started), not in an unhandled rejection. */
 export function CoreBanner() {
   const down = useStore((s) => s.coreDown);
+  const [failed, setFailed] = useState('');
+  const [busy, setBusy] = useState(false);
+  useEffect(() => { if (!down) setFailed(''); }, [down]);
+  async function restart() {
+    setBusy(true);
+    setFailed('');
+    try { await shell.restartCore(); }
+    catch (error) { setFailed(String((error as Error)?.message ?? error) || '没能启动点声核心'); }
+    finally { setBusy(false); }
+  }
   return (
     <AnimatePresence initial={false}>
       {down && (
         <motion.div key="core" className="banner" role="alert" initial={{ opacity: 0, y: -8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }} transition={spring.soft}>
           <span className="banner-ico" data-tone="bad"><AlertTriangle size={15} /></span>
-          <span className="flex-1">{down}</span>
-          <button className="btn btn-sm" onClick={() => shell.restartCore()}><RotateCcw size={13} />重新启动核心</button>
+          <span className="min-w-0 flex-1">
+            {down}
+            {failed && <span className="block text-[12.5px]" style={{ color: 'var(--bad-text)' }} data-restart-error>重新启动没有成功：{failed}</span>}
+          </span>
+          <button className="btn btn-sm" disabled={busy} onClick={restart}><RotateCcw size={13} className={busy ? 'animate-spin' : ''} />重新启动核心</button>
         </motion.div>
       )}
     </AnimatePresence>

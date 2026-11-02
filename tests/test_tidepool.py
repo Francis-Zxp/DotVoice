@@ -15,15 +15,15 @@ from bridge.tidepool import TidepoolAdapter, matches_receiver
 class TidepoolTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
+        # A cleanup, not tearDown: it runs after the cores the tests close with addCleanup, so
+        # no core still writes into the folder being removed.
+        self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         receiver = self.root / "receiver"
         receiver.mkdir()
         self.source = receiver / "tidepool_receiver.py"
         self.source.write_text('VERSION = "4.0.5"\n', encoding="utf-8")
         (self.root / "config.json").write_text(json.dumps({"port": 17876}), encoding="utf-8")
-
-    def tearDown(self):
-        self.temp.cleanup()
 
     def owner(self, **changes):
         result = {"pid": 123, "exe": r"D:\python\python.exe",

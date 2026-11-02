@@ -3,7 +3,11 @@
 The one exception to "only the receiver": while the keyboard hook runs (shortcut
 guard or air-mouse remap), other keyboards' modifier keys (Shift/Ctrl/Alt/Win
 up/down, never any other key) are passed to `on_foreign_key`, so the guard knows a
-Ctrl+P or Shift+F5 typed on a real keyboard is not the pen's."""
+Ctrl+P or Shift+F5 typed on a real keyboard is not the pen's.
+
+While the key probe runs (`observe_pv60`), the Hanvon PV60 receiver's own keyboard, mouse
+buttons / wheel and media keys are reported too - read-only like everything here; its HID
+device is never opened."""
 import ctypes as c
 from ctypes import wintypes as w
 import struct
@@ -11,10 +15,13 @@ import threading
 import time
 
 VID_PID = "VID_ABC8&PID_CA08"
+PV60_ID = "VID_0611&PID_3001"
+CONSUMER_PAGE = 0x0C
+RI_MOUSE_WHEEL, RI_MOUSE_HWHEEL = 0x0400, 0x0800
 MODIFIER_VKS = frozenset((0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5))
 RID_INPUT, RID_HEADER = 0x10000003, 0x10000005
 WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_TIMER = 0xFF, 0xFE, 0x113
-WM_APP_MOUSE = 0x8001
+WM_APP_MOUSE, WM_APP_PV60 = 0x8001, 0x8002
 RIDEV_REMOVE, RIDEV_INPUTSINK, RIDEV_DEVNOTIFY = 0x1, 0x100, 0x2000
 FALLBACK_SCAN_MS = 30000  # device changes arrive as WM_INPUT_DEVICE_CHANGE
 # Nothing registered yet (no receiver at start): no WM_INPUT_DEVICE_CHANGE can arrive, so
@@ -131,6 +138,30 @@ def parse_keyboard(data):
     return {'vk': vk, 'make': make, 'down': not flags & 1, 'message': message}
 
 
+def pv60_events(kind, data):
+    """Key probe: one PV60 raw input as events - keyboard edges, mouse buttons / wheel (movement
+    is left out) and HID reports (its media keys)."""
+    if kind == 0:
+        if len(data) < 20:
+            return []
+        _, buttons, delta = struct.unpack_from('<H2xHh', data)
+        if not buttons:
+            return []
+        event = {'kind': 0, 'buttons': buttons}
+        if buttons & (RI_MOUSE_WHEEL | RI_MOUSE_HWHEEL):
+            event['wheel'] = delta
+        return [event]
+    if kind == 1:
+        key = parse_keyboard(data)
+        return [{'kind': 1, 'vk': key['vk'], 'down': key['down']}] if key else []
+    if kind == 2 and len(data) >= 8:
+        unit, count = int.from_bytes(data[:4], 'little'), int.from_bytes(data[4:8], 'little')
+        if not unit or 8 + unit * count > len(data):
+            return []
+        return [{'kind': 2, 'hex': data[8 + i * unit:8 + (i + 1) * unit].hex()} for i in range(count)]
+    return []
+
+
 class RawMonitor:
     def __init__(self, callback, error_callback=lambda message: None, devices_callback=None):
         self.callback, self.error_callback = callback, error_callback
@@ -145,6 +176,12 @@ class RawMonitor:
         self.want_mouse = False
         self.mouse_registered = False
         self.on_foreign_key = None  # (vk, down) for other keyboards' modifiers; set by the core
+        # Key probe (observe_pv60): the PV60 receiver's native input as {'kind', 'path', ...}.
+        self.on_pv60 = None
+        self.pv60_devices = []
+        self.pv60_pages = {}       # PV60 HID collection handle -> usage page
+        self.pv60_usages = set()   # registered for the probe alone (never a Baseus usage)
+        self.probe_mouse = False   # the mouse registration is the probe's alone
         self.error = None
 
     def start(self):
@@ -161,6 +198,13 @@ class RawMonitor:
         if self.hwnd:
             user32.PostMessageW(self.hwnd, WM_APP_MOUSE, 0, 0)
 
+    def observe_pv60(self, callback):
+        """Key probe on (callback) or off (None): the PV60 receiver's keyboard, mouse and media
+        keys are reported read-only. Off, nothing is registered for it and nothing changes."""
+        self.on_pv60 = callback
+        if self.hwnd:
+            user32.PostMessageW(self.hwnd, WM_APP_PV60, 0, 0)
+
     def _register(self):
         current = devices(all_supported=True)
         baseus = [d for d in current if VID_PID in d["path"]]
@@ -176,14 +220,39 @@ class RawMonitor:
             if not user32.RegisterRawInputDevices(c.byref(reg), 1, c.sizeof(reg)):
                 raise c.WinError(c.get_last_error())
             self.registered.add((page, usage))
+        self.pv60_devices = [d for d in current if PV60_ID in d["path"]]
+        self.pv60_pages = {d["handle"]: d["page"] for d in self.pv60_devices if d["kind"] == 2}
+        self._apply_pv60()
         self._apply_mouse()
         # The same timer id replaces the previous one: 30 s once a receiver is registered.
         user32.SetTimer(self.hwnd, 1, FALLBACK_SCAN_MS if self.registered else EMPTY_SCAN_MS, None)
         if self.devices_callback:
             self.devices_callback(current)
 
+    def _apply_pv60(self):
+        """Key probe: also register the PV60 keyboard and media-key collections (read-only, no
+        RIDEV_NOLEGACY), and remove them again when it stops. Baseus usages are never touched."""
+        wanted = set()
+        if self.on_pv60 is not None:
+            wanted = {(1, 6) if d["kind"] == 1 else (d["page"], d["usage"]) for d in self.pv60_devices
+                      if d["kind"] == 1 or (d["kind"] == 2 and d["page"] == CONSUMER_PAGE)}
+        wanted -= self.registered
+        for page, usage in wanted - self.pv60_usages:
+            reg = Registration(page, usage, RIDEV_INPUTSINK | (0x20 if usage == 0 else 0), self.hwnd)
+            if not user32.RegisterRawInputDevices(c.byref(reg), 1, c.sizeof(reg)):
+                raise c.WinError(c.get_last_error())
+        for page, usage in self.pv60_usages - wanted - self.registered:
+            reg = Registration(page, usage, RIDEV_REMOVE, None)
+            user32.RegisterRawInputDevices(c.byref(reg), 1, c.sizeof(reg))
+        self.pv60_usages = wanted
+
     def _apply_mouse(self):
         want = self.want_mouse and bool(self.mouse_handles)
+        # The probe reads the PV60's mouse buttons too; the Baseus mouse stays unread unless
+        # the air mouse wants it, exactly as before.
+        probe = self.on_pv60 is not None and any(d["kind"] == 0 for d in self.pv60_devices)
+        self.probe_mouse = probe and not want
+        want = want or probe
         if want and not self.mouse_registered:
             reg = Registration(1, 2, RIDEV_INPUTSINK | RIDEV_DEVNOTIFY, self.hwnd)
             if not user32.RegisterRawInputDevices(c.byref(reg), 1, c.sizeof(reg)):
@@ -209,12 +278,19 @@ class RawMonitor:
                 self.known[header.device] = path
         foreign = self.on_foreign_key
         if VID_PID not in path:
+            observe = self.on_pv60
+            if observe is not None and PV60_ID in path and (
+                    header.kind != 2 or self.pv60_pages.get(header.device) == CONSUMER_PAGE):
+                for event in pv60_events(header.kind, self._data(raw_handle)):
+                    observe({**event, "path": path})
             if header.kind == 1 and foreign is not None and header.device:  # (injected input has no device)
                 data = self._data(raw_handle)
                 key = parse_keyboard(data) if data else None
                 if key and key['vk'] in MODIFIER_VKS:
                     foreign(key['vk'], key['down'])
             return
+        if header.kind == 0 and self.probe_mouse:
+            return  # registered for the PV60 probe alone: the Baseus mouse stays unread
         data = self._data(raw_handle)
         if not data:
             return
@@ -265,6 +341,8 @@ class RawMonitor:
                     self._register()
                 elif msg == WM_APP_MOUSE:
                     self._apply_mouse()
+                elif msg == WM_APP_PV60:
+                    self._register()
                 elif msg == 0x10:
                     user32.DestroyWindow(hwnd)
                     return 0
@@ -294,7 +372,7 @@ class RawMonitor:
             self.error_callback(self.error)
             self.ready.set()
         finally:
-            for page, usage in self.registered | ({(1, 2)} if self.mouse_registered else set()):
+            for page, usage in self.registered | self.pv60_usages | ({(1, 2)} if self.mouse_registered else set()):
                 reg = Registration(page, usage, RIDEV_REMOVE, None)
                 user32.RegisterRawInputDevices(c.byref(reg), 1, c.sizeof(reg))
             user32.UnregisterClassW(class_name, instance)

@@ -185,7 +185,7 @@ try {
       window.__demo.emit('partial', { text: '下一段保留', source: 'cloud' });
     });
     await text(mirror, '下一段保留');
-    await send(controller, 'overlay://action', { type:'dismiss', session:previous.startedAt, token:previous.token });
+    await send(controller, 'overlay://action', { type:'dismiss', session:previous.session, token:previous.token });
     await text(controller, '下一段保留');
     await text(mirror, '下一段保留');
   });

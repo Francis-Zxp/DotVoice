@@ -242,7 +242,7 @@ describe('capsule machine', () => {
 
   it('a pin from a card fading out never pins the chip that replaced it', () => {
     const note = run([mode('notes'), { type: 'state', phase: 'recording', at: 1 }]);
-    const expected = { session: note.startedAt, token: note.token };
+    const expected = { session: note.session, token: note.token };
     const chip = reduce(note, { type: 'empty' });
     expect(chip.view).toBe('chip');
     expect(reduce(chip, { type: 'pin', value: true, expected })).toBe(chip);
@@ -336,7 +336,8 @@ describe('capsule machine', () => {
     const rand = () => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648);
     const pick = <T,>(xs: readonly T[]) => xs[Math.floor(rand() * xs.length)];
     const MODES = ['input', 'notes', 'present'] as const;
-    const KINDS = ['mode', 'tool', 'saved', 'error', 'drag', 'drop', 'empty'];
+    // 'wait': a session that never left 'starting' says why it ended (B13), never a silent fold.
+    const KINDS = ['mode', 'tool', 'saved', 'error', 'drag', 'drop', 'empty', 'wait'];
     const next = (m: Model): Event => {
       const r = rand();
       if (r < .35) return mode(pick(MODES), rand() < .2 ? pick(MODES) : null);
@@ -425,21 +426,47 @@ describe('capsule machine', () => {
   it('queued stale mirror actions cannot pin or dismiss the new recording in the same batch', () => {
     const old = run([mode('notes'), { type: 'state', phase: 'recording', at: 1 },
       { type: 'result', destination: 'notes', text: '前一段', at: 2 }, { type: 'state', phase: 'idle', at: 3 }]);
-    const expected = { session: old.startedAt, token: old.token };
+    const expected = { session: old.session, token: old.token };
     for (const action of [{ type: 'dismiss', expected }, { type: 'pin', value: true, expected }] as Event[]) {
       const current = run([{ type: 'state', phase: 'starting', at: 4 }, { type: 'state', phase: 'recording', at: 5 }], old);
       expect(reduce(current, action)).toBe(current);
-      expect(current).toMatchObject({ view: 'note', phase: 'recording', startedAt: 5, pinned: false });
+      expect(current).toMatchObject({ view: 'note', phase: 'recording', startedAt: 5, pinned: false, session: old.session + 1 });
     }
+  });
+
+  it('a pin or 收起 clicked while a PV60 note was warming still counts once its microphone is live', () => {
+    // Taken from the card as the screen showed it (warming: no start time yet), reduced after 'live'.
+    const warming = run([mode('notes'), { type: 'state', phase: 'starting', at: 1 }, { type: 'state', phase: 'recording', at: 2, mic: 'warming' }]);
+    const expected = { session: warming.session, token: warming.token };
+    for (const steps of [[{ type: 'state', phase: 'recording', at: 3, mic: 'live' }],
+      [{ type: 'state', phase: 'recording', at: 3, mic: 'slow' }, { type: 'state', phase: 'recording', at: 4, mic: 'live' }]] as Event[][]) {
+      const live = run(steps, warming);
+      expect(live).toMatchObject({ view: 'note', mic: 'live', session: warming.session });
+      expect(live.startedAt).not.toBeNull();
+      expect(reduce(live, { type: 'pin', value: true, expected }).pinned).toBe(true);
+      expect(reduce(live, { type: 'dismiss', expected }).view).toBe('hidden');
+    }
+    // Every new session is a new identity, also one that starts at the same moment.
+    const next = run([{ type: 'state', phase: 'idle', at: 5 }, { type: 'state', phase: 'recording', at: 5 }], warming);
+    expect(next.session).toBe(warming.session + 1);
   });
 
   it('a final note retains a bounded copy of its waveform for newly attached screens', () => {
     const envelope = Array.from({ length: 900 }, (_, i) => i / 900);
     const m = run([mode('notes'), { type: 'state', phase: 'recording', at: 1 },
       { type: 'result', destination: 'notes', text: '记住这个想法。', at: 2, envelope }]);
-    expect(m.envelope).toEqual(envelope.slice(0, 600));
+    // B21: the whole recording in 600 buckets (was: only its first 600 levels).
+    expect(m.envelope).toHaveLength(600);
+    expect(m.envelope?.[0]).toBeCloseTo((0 + 1 / 900) / 2);
+    expect(m.envelope?.[599]).toBeCloseTo((898 + 899) / 2 / 900);
     envelope[0] = 1;
-    expect(m.envelope?.[0]).toBe(0);
+    expect(m.envelope?.[0]).toBeCloseTo(1 / 1800);
+    // A short one is copied as it is.
+    const short = [0.1, 0.2, 0.3];
+    const copied = run([{ type: 'state', phase: 'idle', at: 3 }, { type: 'state', phase: 'recording', at: 4 },
+      { type: 'result', destination: 'notes', text: '短。', at: 5, envelope: short }], m);
+    expect(copied.envelope).toEqual(short);
+    expect(copied.envelope).not.toBe(short);
     const next = run([{ type: 'state', phase: 'idle', at: 3 }, { type: 'state', phase: 'recording', at: 4 }], m);
     expect(next.envelope).toBeUndefined();
   });
@@ -503,5 +530,314 @@ describe('capsule machine', () => {
     expect(m.view).toBe('hidden');
     m = run([{ type: 'config', enabled: false, onSwitch: true, linger: 5 }, mode('notes'), { type: 'state', phase: 'recording', at: 3 }]);
     expect(m.view).toBe('hidden');
+  });
+
+  it.each(['input', 'notes', 'present'] as const)('re-enabling the capsule restores the current %s recording and its live updates', (destination) => {
+    let m = run([mode(destination), { type: 'state', phase: 'recording', at: 1 },
+      { type: 'partial', text: '第一句', source: 'cloud' }]);
+    const session = m.session;
+    m = run([{ type: 'config', enabled: false, onSwitch: true, linger: 5 },
+      { type: 'partial', text: '第一句 第二句', source: 'cloud' },
+      { type: 'state', phase: 'recording', at: 2, whisper: true }], m);
+    expect(m.view).toBe('hidden');
+    m = reduce(m, { type: 'config', enabled: true, onSwitch: true, linger: 5 });
+    const view = destination === 'notes' ? 'note' : 'live';
+    expect(m).toMatchObject({ view, session, text: '第一句 第二句', startedAt: 1, whisper: true, timer: null });
+    m = run([{ type: 'partial', text: '第三句', source: 'cloud' }, { type: 'state', phase: 'recording', at: 3, whisper: true }], m);
+    expect(m).toMatchObject({ view, session, text: '第三句', startedAt: 1 });
+  });
+
+  it.each(['starting', 'processing'] as const)('re-enabling also restores a note still %s', (phase) => {
+    const m = run([mode('notes'), { type: 'state', phase: 'starting', at: 1 },
+      { type: 'state', phase, at: 2 }, { type: 'config', enabled: false, onSwitch: true, linger: 5 },
+      { type: 'config', enabled: true, onSwitch: true, linger: 5 }]);
+    expect(m).toMatchObject({ view: 'note', phase, done: false, timer: null });
+  });
+
+  it('a recording begun while disabled restores its own session when enabled', () => {
+    const m = run([{ type: 'config', enabled: false, onSwitch: true, linger: 5 }, mode('notes'),
+      { type: 'state', phase: 'starting', at: 1, destination: 'notes' },
+      { type: 'state', phase: 'recording', at: 2, destination: 'notes' },
+      { type: 'partial', text: '当前笔记', source: 'cloud' },
+      { type: 'config', enabled: true, onSwitch: true, linger: 5 }]);
+    expect(m).toMatchObject({ view: 'note', session: 1, sessionMode: 'notes', startedAt: 2, text: '当前笔记' });
+  });
+
+  it('disabling and enabling never reopens a session explicitly dismissed by the user', () => {
+    const m = run([mode('notes'), { type: 'state', phase: 'recording', at: 1 }, { type: 'dismiss' },
+      { type: 'config', enabled: false, onSwitch: true, linger: 5 },
+      { type: 'config', enabled: true, onSwitch: true, linger: 5 },
+      { type: 'partial', text: '仍在录音', source: 'cloud' }, { type: 'state', phase: 'recording', at: 2 }]);
+    expect(m).toMatchObject({ view: 'hidden', text: '仍在录音', startedAt: 1 });
+  });
+
+  it.each([
+    { type: 'result', destination: 'input', text: '已完成。', at: 3 },
+    { type: 'empty' }, { type: 'test' }, { type: 'failed', message: '本段未完成' },
+  ] as Event[])('an outcome ($type) received while disabled is never restored as a live recording', (outcome) => {
+    const m = run([{ type: 'state', phase: 'recording', at: 1 },
+      { type: 'config', enabled: false, onSwitch: true, linger: 5 },
+      { type: 'state', phase: 'processing', at: 2 }, outcome,
+      { type: 'config', enabled: true, onSwitch: true, linger: 5 }]);
+    expect(m).toMatchObject({ view: 'hidden', done: true });
+  });
+});
+
+const refusal = (over: Partial<Extract<Event, { type: 'refusal' }>> = {}): Event =>
+  ({ type: 'refusal', reason: 'other_pen', title: 'BS-OH085 #1 · 请稍候', hint: 'PV60 正在录音，说完再按 ⑥', pen: 'BS-OH085 #1', ...over });
+const recording = (at: number, over: Partial<Extract<Event, { type: 'state' }>> = {}): Event => ({ type: 'state', phase: 'recording', at, ...over });
+
+describe('refused presses (plan §3)', () => {
+  it('with no card on screen: a wait chip with the core\'s words, longer while a Baseus light is on', () => {
+    let m = run([refusal({ reason: 'processing', title: '上一段还在识别', hint: '稍等几秒，识别完再按 ⑥', pen: 'BS-OH085 #1' })]);
+    expect(m).toMatchObject({ view: 'chip', chip: { kind: 'wait', title: '上一段还在识别', text: '稍等几秒，识别完再按 ⑥', count: 1 }, timer: { ms: 2400, then: 'hide' } });
+    expect(m.done).toBe(false);
+    m = run([refusal({ latched: true })]);
+    expect(m.timer).toEqual({ ms: 2800, then: 'hide' });
+  });
+
+  it('the same press repeated counts up per pen and reason (×N) and restarts the chip\'s timer', () => {
+    let m = run([refusal()]);
+    const first = m.token;
+    m = reduce(m, refusal());
+    expect(m.chip).toMatchObject({ kind: 'wait', count: 2 });
+    expect(reduce(m, { type: 'timeout', token: first }).view).toBe('chip');
+    m = reduce(m, refusal({ pen: 'BS-OH085 #2' }));
+    expect(m.chip?.count).toBe(1);
+    m = run([refusal({ pen: 'BS-OH085 #2' }), refusal({ pen: 'BS-OH085 #2', reason: 'paused', title: '语音输入已暂停' })], m);
+    expect(m.chip).toMatchObject({ title: '语音输入已暂停', count: 1 });
+    expect(reduce(m, { type: 'timeout', token: m.token }).view).toBe('hidden');
+  });
+
+  it('over a recording card: a pill beside it; the card\'s text, timer and token never move', () => {
+    let m = run([recording(1), { type: 'partial', text: '正在说的话', source: 'cloud' }]);
+    const card = { view: m.view, token: m.token, timer: m.timer, text: m.text, startedAt: m.startedAt };
+    m = reduce(m, refusal({ quiet: true }));
+    expect({ view: m.view, token: m.token, timer: m.timer, text: m.text, startedAt: m.startedAt }).toEqual(card);
+    expect(m.satellite).toMatchObject({ kind: 'wait', title: 'BS-OH085 #1 · 请稍候', count: 1, ms: 2200 });
+    const pill = m.satellite!.token;
+    m = reduce(m, refusal({ quiet: true }));
+    expect(m.satellite).toMatchObject({ count: 2 });
+    expect(m.token).toBe(card.token);
+    // The first pill's timer is stale; the current one ends the pill and only the pill.
+    expect(reduce(m, { type: 'satellite_timeout', token: pill }).satellite).not.toBeNull();
+    m = reduce(m, { type: 'satellite_timeout', token: m.satellite!.token });
+    expect(m.satellite).toBeNull();
+    expect({ view: m.view, token: m.token, timer: m.timer, text: m.text, startedAt: m.startedAt }).toEqual(card);
+    // A note card too, and a pinned finished note; the pill goes when the card goes.
+    m = run([mode('notes'), recording(2), { type: 'pin' }, { type: 'result', destination: 'notes', text: '记下了。', at: 3 }, refusal()]);
+    expect(m).toMatchObject({ view: 'note', pinned: true, satellite: { kind: 'wait' } });
+    expect(reduce(m, { type: 'dismiss' })).toMatchObject({ view: 'hidden', satellite: null });
+  });
+
+  it('a press refused at the start says why instead of folding a card that reads 正在听 (B13)', () => {
+    // OpenLess busy with another app: starting, then idle with the reason.
+    let m = run([{ type: 'state', phase: 'starting', at: 1 }, { type: 'state', phase: 'idle', at: 2, message: '另一台设备正在说话，请等它说完再按录音键' }]);
+    expect(m).toMatchObject({ view: 'chip', done: true, chip: { kind: 'wait', title: '没有开始录音', text: '另一台设备正在说话，请等它说完再按录音键' } });
+    expect(m.timer?.then).toBe('hide');
+    // With the core's own refusal in between, its words are used.
+    m = run([{ type: 'state', phase: 'starting', at: 3 }, refusal({ reason: 'engine_busy', title: '另一台设备正在说话', hint: '等它说完再按 ⑥' }),
+      { type: 'state', phase: 'idle', at: 4 }], m);
+    expect(m).toMatchObject({ view: 'chip', satellite: null, chip: { kind: 'wait', title: '另一台设备正在说话', text: '等它说完再按 ⑥' } });
+    // A recording that ended without a result still folds (now frozen, see LiveView's 已中断).
+    m = run([recording(5), { type: 'state', phase: 'idle', at: 9 }], m);
+    expect(m).toMatchObject({ view: 'live', done: false, stoppedAt: 9, timer: { ms: 1200, then: 'hide' } });
+  });
+
+  it('a press refused at the start again and again counts up (×N), per pen and reason', () => {
+    // OpenLess busy with another app: every press is starting → refusal(engine_busy) → idle.
+    const busy = (at: number, pen = 'BS-OH085 #1'): Event[] => [{ type: 'state', phase: 'starting', at },
+      refusal({ reason: 'engine_busy', title: '另一台设备正在说话', hint: '等它说完再按 ⑥', pen }), { type: 'state', phase: 'idle', at: at + 0.1 }];
+    let m = run(busy(1));
+    expect(m.chip).toMatchObject({ kind: 'wait', key: 'BS-OH085 #1|engine_busy', count: 1 });
+    const first = m.token;
+    m = run(busy(2), m);
+    expect(m.chip).toMatchObject({ kind: 'wait', key: 'BS-OH085 #1|engine_busy', count: 2, title: '另一台设备正在说话' });
+    expect(reduce(m, { type: 'timeout', token: first }).view).toBe('chip');  // the chip's timer restarted
+    // The pill shown for the moment between the refusal and idle already counts on.
+    const pill = run(busy(3).slice(0, 2), m);
+    expect(pill.satellite).toMatchObject({ kind: 'wait', count: 3 });
+    m = run(busy(3), m);
+    expect(m.chip?.count).toBe(3);
+    // Another pen, or the chip gone before the next press: a new run.
+    expect(run(busy(4, 'PV60'), m).chip).toMatchObject({ key: 'PV60|engine_busy', count: 1 });
+    m = run([{ type: 'timeout', token: m.token }, ...busy(9)], m);
+    expect(m.chip?.count).toBe(1);
+    // Any other chip in between (74 refused, 75 switched the pen's mic off, 74 again) ends the run.
+    m = run([{ type: 'latch', kind: 'off', title: 'BS-OH085 笔麦已关闭' }, ...busy(11)], m);
+    expect(m.chip?.count).toBe(1);
+    // A press that went on to record ends it too.
+    m = run([{ type: 'state', phase: 'starting', at: 12 }, recording(13), { type: 'state', phase: 'idle', at: 14 }, ...busy(15)], m);
+    expect(m.chip?.count).toBe(1);
+    // An older core that only says why at idle: the same press counts up as well.
+    const plain: Event[] = [{ type: 'state', phase: 'starting', at: 20 }, { type: 'state', phase: 'idle', at: 21, message: '另一台设备正在说话，请等它说完再按录音键' }];
+    expect(run([...plain, ...plain]).chip).toMatchObject({ kind: 'wait', key: 'start', count: 2 });
+  });
+
+  it('a disabled capsule shows no refusal at all', () => {
+    expect(run([{ type: 'config', enabled: false, onSwitch: true, linger: 5 }, refusal(), { type: 'latch', kind: 'off', title: 'BS-OH085 笔麦已关闭' }]).view).toBe('hidden');
+  });
+});
+
+describe('Baseus light (latch)', () => {
+  it('the reminder waits for the result card, then shows once', () => {
+    let m = run([recording(1), { type: 'state', phase: 'processing', at: 2 }, { type: 'result', destination: 'input', text: '好的。', at: 3 },
+      { type: 'latch', kind: 'reminder', title: 'BS-OH085 笔灯还亮着', hint: '按一下 ⑥ 熄灭' }]);
+    expect(m).toMatchObject({ view: 'live', done: true, latchLater: { title: 'BS-OH085 笔灯还亮着' } });
+    m = reduce(m, { type: 'timeout', token: m.token });
+    expect(m).toMatchObject({ view: 'chip', chip: { kind: 'latch', title: 'BS-OH085 笔灯还亮着', text: '按一下 ⑥ 熄灭' }, timer: { ms: 4000 }, latchLater: null });
+    expect(reduce(m, { type: 'timeout', token: m.token }).view).toBe('hidden');
+    // Nothing on screen: at once.
+    expect(run([{ type: 'latch', kind: 'reminder', title: 'BS-OH085 笔灯还亮着', hint: '按一下 ⑥ 熄灭' }]).chip?.kind).toBe('latch');
+  });
+
+  it('the pen switching its mic off cancels a pending reminder and is confirmed briefly', () => {
+    let m = run([recording(1), { type: 'result', destination: 'input', text: '好。', at: 2 }, { type: 'latch', kind: 'reminder', title: 'BS-OH085 笔灯还亮着' },
+      { type: 'latch', kind: 'off', title: 'BS-OH085 笔麦已关闭', hint: '再按 ⑥ 开始说话' }]);
+    expect(m).toMatchObject({ view: 'chip', chip: { kind: 'latch_off', title: 'BS-OH085 笔麦已关闭' }, latchLater: null, timer: { ms: 1800 } });
+    // While another pen records: only the small pill.
+    m = run([recording(3), { type: 'latch', kind: 'off', title: 'BS-OH085 笔麦已关闭' }], m);
+    expect(m).toMatchObject({ view: 'live', satellite: { kind: 'off', title: 'BS-OH085 笔麦已关闭' } });
+  });
+
+  const reminder: Event = { type: 'latch', kind: 'reminder', title: 'BS-OH085 笔灯还亮着', hint: '按一下 ⑥ 熄灭', pen: 'BS-OH085 #1' };
+  const pv60Session = (at: number, notes = false): Event[] => [{ type: 'state', phase: 'starting', at, ownerLabel: 'PV60', destination: notes ? 'notes' : 'input' },
+    recording(at + 1, { ownerLabel: 'PV60' }), { type: 'state', phase: 'processing', at: at + 2 },
+    { type: 'result', destination: notes ? 'notes' : 'input', text: '好的。', at: at + 3 }, { type: 'state', phase: 'idle', at: at + 4 }];
+
+  it('a reminder still due when the next recording begins is said after that recording, not dropped', () => {
+    // The core says it once, while the result card is still up; the next dictation starts at once.
+    let m = run([...pv60Session(1), reminder, ...pv60Session(10).slice(0, 2)]);
+    expect(m).toMatchObject({ view: 'live', done: false, latchLater: { title: 'BS-OH085 笔灯还亮着', pen: 'BS-OH085 #1' } });
+    m = run(pv60Session(10).slice(2), m);
+    expect(m).toMatchObject({ view: 'live', done: true });
+    m = reduce(m, { type: 'timeout', token: m.token });
+    expect(m).toMatchObject({ view: 'chip', chip: { kind: 'latch', title: 'BS-OH085 笔灯还亮着', text: '按一下 ⑥ 熄灭' }, latchLater: null });
+    expect(reduce(m, { type: 'timeout', token: m.token }).view).toBe('hidden');
+    // That recording cancelled: said at once instead of hiding.
+    m = run([...pv60Session(20), reminder, ...pv60Session(30).slice(0, 2), { type: 'state', phase: 'disconnected', at: 32 }]);
+    expect(m.chip).toMatchObject({ kind: 'latch', title: 'BS-OH085 笔灯还亮着' });
+    // The latched pen itself records next (its light is that recording's): no reminder for it.
+    m = run([...pv60Session(40), reminder, { type: 'state', phase: 'starting', at: 50, ownerLabel: 'BS-OH085 #1' }, recording(51, { ownerLabel: 'BS-OH085 #1' })]);
+    expect(m.latchLater).toBeNull();
+    // The pen reported its microphone off meanwhile: nothing left to say.
+    m = run([...pv60Session(60), reminder, ...pv60Session(70).slice(0, 2), { type: 'latch', kind: 'off', title: 'BS-OH085 笔麦已关闭' }, ...pv60Session(70).slice(2)]);
+    expect(reduce(m, { type: 'timeout', token: m.token }).view).toBe('hidden');
+  });
+
+  it('beside a pinned note the reminder is a pill once its session is over, never waiting for a dismiss', () => {
+    // Arrives after the pinned note's own session: at once, as a pill (amber: a light is on).
+    let m = run([mode('notes'), recording(1), { type: 'pin' }, { type: 'result', destination: 'notes', text: '固定的便签。', at: 2 },
+      { type: 'state', phase: 'idle', at: 3 }, reminder]);
+    expect(m).toMatchObject({ view: 'note', pinned: true, latchLater: null, satellite: { kind: 'latch', title: 'BS-OH085 笔灯还亮着', hint: '按一下 ⑥ 熄灭', latched: true, ms: 4000 } });
+    expect(reduce(m, { type: 'satellite_timeout', token: m.satellite!.token })).toMatchObject({ view: 'note', pinned: true, satellite: null });
+    // Waiting for a lingering note that is then pinned: at once beside it.
+    m = run([mode('notes'), ...pv60Session(10, true), reminder]);
+    expect(m).toMatchObject({ view: 'note', pinned: false, satellite: null, latchLater: { title: 'BS-OH085 笔灯还亮着' } });
+    expect(reduce(m, { type: 'pin' })).toMatchObject({ view: 'note', pinned: true, latchLater: null, satellite: { kind: 'latch' } });
+    // Due from an earlier recording when the next note is pinned mid-recording: beside it once that note is over.
+    m = run([mode('notes'), ...pv60Session(30, true), reminder, ...pv60Session(40, true).slice(0, 2), { type: 'pin' }]);
+    expect(m).toMatchObject({ view: 'note', pinned: true, done: false, satellite: null, latchLater: { title: 'BS-OH085 笔灯还亮着' } });
+    m = run(pv60Session(40, true).slice(2), m);
+    expect(m).toMatchObject({ view: 'note', pinned: true, done: true, latchLater: null, satellite: { kind: 'latch' } });
+  });
+});
+
+describe('PV60 microphone and the timer', () => {
+  it('warming: no timer yet; it starts when the microphone is live, and freezes at the tail', () => {
+    let m = run([{ type: 'state', phase: 'starting', at: 1 }, recording(2, { mic: 'warming', ownerLabel: 'PV60' })]);
+    expect(m).toMatchObject({ view: 'live', mic: 'warming', startedAt: null, ownerLabel: 'PV60' });
+    m = reduce(m, recording(3, { mic: 'slow' }));
+    expect(m).toMatchObject({ mic: 'slow', startedAt: null });
+    const token = m.token, session = m.session;
+    m = reduce(m, recording(4, { mic: 'live' }));
+    expect(m).toMatchObject({ mic: 'live', startedAt: 4, stoppedAt: null });
+    // The same card (same session and token): a pin or close click in flight still counts.
+    expect([m.token, m.session]).toEqual([token, session]);
+    m = reduce(m, recording(9, { mic: 'live', tail: true }));
+    expect(m).toMatchObject({ tail: true, startedAt: 4, stoppedAt: 9 });
+    m = reduce(m, { type: 'state', phase: 'processing', at: 10 });
+    expect(m).toMatchObject({ mic: null, tail: false, stoppedAt: 9 });
+  });
+
+  it('a stop pressed before the microphone went live: the tail with no timer, and nothing claimed as heard', () => {
+    let m = run([{ type: 'state', phase: 'starting', at: 1 }, recording(2, { mic: 'warming' }), recording(2.8, { mic: 'warming', tail: true })]);
+    expect(m).toMatchObject({ view: 'live', mic: 'warming', tail: true, startedAt: null, stoppedAt: null, unheard: false });
+    // The core still turns it 'slow' during the tail: it stays the tail.
+    m = reduce(m, recording(3.2, { mic: 'slow', tail: true }));
+    expect(m).toMatchObject({ mic: 'slow', tail: true, startedAt: null });
+    m = reduce(m, { type: 'state', phase: 'processing', at: 3.4 });
+    expect(m).toMatchObject({ mic: null, tail: false, startedAt: null, stoppedAt: null, unheard: true });
+    // Live during the tail after all: heard.
+    m = run([{ type: 'state', phase: 'idle', at: 4 }, { type: 'state', phase: 'starting', at: 5 }, recording(6, { mic: 'warming' }),
+      recording(7, { mic: 'warming', tail: true }), recording(7.2, { mic: 'live', tail: true }), { type: 'state', phase: 'processing', at: 8 }], m);
+    expect(m).toMatchObject({ unheard: false, startedAt: 7.2, stoppedAt: 7.2 });
+    // A recognition restored from a snapshot (no timer either) was heard.
+    const restored = run([{ type: 'snapshot', at: 100, seen: { mode: false, state: false, tool: false, partial: false },
+      snapshot: { destination: 'input', pending_mode: null, armed: true, tool: 'laser', state: { phase: 'processing', message: '' }, live_text: '', live_source: null } }]);
+    expect(restored).toMatchObject({ view: 'live', phase: 'processing', startedAt: null, unheard: false });
+  });
+
+  it('the timer stops when the recording stops, never counting through recognition (B17)', () => {
+    let m = run([recording(1), { type: 'state', phase: 'processing', at: 5 }, { type: 'state', phase: 'processing', at: 6 }]);
+    expect(m).toMatchObject({ startedAt: 1, stoppedAt: 5 });
+    // A Baseus recording (no mic state) counts from its first recording event; the next session resets.
+    m = run([{ type: 'result', destination: 'input', text: '好。', at: 7 }, { type: 'state', phase: 'idle', at: 8 }, recording(9)], m);
+    expect(m).toMatchObject({ startedAt: 9, stoppedAt: null, ownerLabel: '' });
+  });
+
+  it('knows how many pens are online, from the snapshot and from instances events', () => {
+    const pen = (id: string, present: boolean) => ({ id, model: 'baseus' as const, label: id, present, battery: null, last_used: null, active: false });
+    let m = run([{ type: 'snapshot', at: 1, seen: { mode: false, state: false, tool: false, partial: false },
+      snapshot: { destination: 'input', pending_mode: null, armed: true, tool: 'laser', state: { phase: 'idle', message: '' }, live_text: '', live_source: null,
+        instances: [pen('a', true), pen('b', true), pen('c', false)] } }]);
+    expect(m.pens).toBe(2);
+    m = reduce(m, { type: 'pens', count: 1 });
+    expect(m.pens).toBe(1);
+  });
+});
+
+describe('capsule fixes (B18–B20)', () => {
+  it('the switch deferred to the end of a session follows the typed-text card instead of replacing it (B18)', () => {
+    let m = run([mode('input'), recording(1), mode('input', 'notes'), { type: 'state', phase: 'processing', at: 2 },
+      { type: 'result', destination: 'input', text: '好。', at: 3 }, { type: 'state', phase: 'idle', at: 4 },
+      { type: 'mode', value: 'notes', pending: null, armed: true, source: 'pending' }]);
+    expect(m).toMatchObject({ view: 'live', done: true, mode: 'notes', modeLater: 'notes' });
+    m = reduce(m, { type: 'timeout', token: m.token });
+    expect(m).toMatchObject({ view: 'chip', chip: { kind: 'mode', mode: 'notes', pending: false }, timer: { ms: 3200 }, modeLater: null });
+    // After a failed recording's chip too.
+    m = run([mode('input'), recording(5), mode('input', 'notes'), { type: 'failed', message: '与豆包语音的连接中断，本段未完成' },
+      { type: 'state', phase: 'idle', at: 6 }, { type: 'mode', value: 'notes', pending: null, armed: true, source: 'pending' }]);
+    expect(m).toMatchObject({ view: 'chip', chip: { kind: 'failed' }, modeLater: 'notes' });
+  });
+
+  it('切换时显示 off: no tool chip either, the tool still changes (B19)', () => {
+    const m = run([{ type: 'config', enabled: true, onSwitch: false, linger: 5 }, mode('present'), { type: 'tool', tool: 'spotlight' }]);
+    expect(m).toMatchObject({ view: 'hidden', chip: null, tool: 'spotlight' });
+  });
+
+  it('a chip over a dismissed card keeps its timer through processing and later recording events (B20)', () => {
+    // dismiss → a deferred-switch chip → stop: the chip still fades on its own.
+    let m = run([mode('notes'), recording(1), { type: 'dismiss' }, mode('notes', 'present')]);
+    expect(m).toMatchObject({ view: 'chip', timer: { ms: 1800 } });
+    const token = m.token;
+    m = reduce(m, { type: 'state', phase: 'processing', at: 2 });
+    expect(m).toMatchObject({ view: 'chip', timer: { ms: 1800 }, token });
+    expect(reduce(m, { type: 'timeout', token }).view).toBe('hidden');
+    // dismiss → a tool chip → whisper boosting begins: the dismissed note never comes back.
+    m = run([mode('present'), { type: 'state', phase: 'starting', at: 3, destination: 'notes' }, recording(4, { destination: 'notes' }), { type: 'dismiss' },
+      { type: 'tool', tool: 'laser' }, recording(5, { whisper: true })]);
+    expect(m).toMatchObject({ view: 'chip', chip: { kind: 'tool' }, timer: { ms: 1500 } });
+    m = reduce(m, { type: 'timeout', token: m.token });
+    expect(m.view).toBe('hidden');
+    expect(reduce(m, recording(6, { whisper: true })).view).toBe('hidden');
+  });
+
+  it('a loud end of a long note still shows at its end (B21)', () => {
+    const envelope = Array.from({ length: 1800 }, (_, i) => (i >= 1500 ? 0.9 : 0.01));
+    const m = run([mode('notes'), recording(1), { type: 'result', destination: 'notes', text: '长笔记。', at: 2, envelope }]);
+    expect(m.envelope).toHaveLength(600);
+    expect(Math.max(...m.envelope!.slice(500))).toBeCloseTo(0.9);
+    expect(Math.max(...m.envelope!.slice(0, 499))).toBeCloseTo(0.01);
   });
 });

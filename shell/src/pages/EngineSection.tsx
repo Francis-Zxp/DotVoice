@@ -159,6 +159,8 @@ function FormHeader({ kind, engine, current, title }: { kind: EngineKind; engine
   const [busy, setBusy] = useState(false);
   const why = secrets || kind === 'openless' || kind === 'hotkey' ? missing(kind, engine, secrets) : '正在读取密钥状态…';
   const problem = current ? (info.error || (state.phase === 'error' ? state.message : '')) : '';
+  // The same test as the engine's card: its header chip never reads a green 正在使用 beside a problem.
+  const bad = current && (state.phase === 'error' || !!info.error);
   async function use() {
     setBusy(true);
     await setEngine({ kind });
@@ -169,11 +171,12 @@ function FormHeader({ kind, engine, current, title }: { kind: EngineKind; engine
       <div className="min-w-0 flex-1">
         <div className="title-md">{ENGINE_TITLE[kind]}</div>
         <p className="muted mt-1 text-[12.5px] leading-[1.65]">{ABOUT[kind]}</p>
-        {problem && <p className="mt-1.5 flex items-start gap-1.5 text-[12.5px] leading-relaxed" style={{ color: 'var(--bad)' }}><AlertTriangle size={13} className="mt-[3px] shrink-0" />{problem}</p>}
+        {problem && <p className="mt-1.5 flex items-start gap-1.5 text-[12.5px] leading-relaxed" style={{ color: 'var(--bad-text)' }}><AlertTriangle size={13} className="mt-[3px] shrink-0" />{problem}</p>}
       </div>
       <div className="flex shrink-0 flex-col items-end gap-1">
         {current ? (
-          <span className="chip engine-using"><i className="dot" data-on="true" />正在使用</span>
+          <span className="chip engine-using" data-tone={bad ? 'bad' : undefined}>
+            <i className="dot" data-on={!bad || undefined} data-tone={bad ? 'bad' : undefined} />{bad ? '正在使用 · 有问题' : '正在使用'}</span>
         ) : (
           <button className="btn btn-primary btn-sm" disabled={!!why || busy} onClick={use}>{busy && <RefreshCw size={13} className="animate-spin" />}{switchText(title ?? ENGINE_TITLE[kind])}</button>
         )}
@@ -343,6 +346,8 @@ function PolishForm({ engine }: { engine: EnginePrefs }) {
 
 function OpenLessPanel({ status, loading, onRefresh }: { status: OpenLessStatus | null; loading: boolean; onRefresh: () => void }) {
   const remote = status?.remote_input && status.paired;
+  // Installed, running and paired: the how-to has done its job and steps aside.
+  const ready = !!status?.installed && !!status.running && !!remote;
   return (
     <div className="engine-rows">
       <div className="setting-row flex-wrap gap-2.5">
@@ -359,18 +364,20 @@ function OpenLessPanel({ status, loading, onRefresh }: { status: OpenLessStatus 
           <RefreshCw size={13} className={loading ? 'animate-spin' : ''} />刷新
         </button>
       </div>
-      <div className="setting-row block">
-        <div className="title-sm">怎样接入</div>
-        <ol className="engine-steps">
-          <li>打开 OpenLess → 设置，开启<b>远程输入</b>；识别服务和润色风格保持不变。</li>
-          <li>保持 OpenLess 运行。点声自动读取本机的配对码，不会修改 OpenLess 的任何文件。</li>
-          <li>是否显示实时文字取决于 OpenLess 的远程输入支持；没有实时文字时显示声线，说完后显示定稿。</li>
-        </ol>
-        <p className="faint mt-2.5 flex items-start gap-1.5 text-[12px] leading-relaxed">
-          <ShieldCheck size={13} className="mt-[3px] shrink-0" />
-          OpenLess 的远程输入会在局域网监听（有 6 位配对码保护）；点声只连接这台电脑的 127.0.0.1。不用时可以在 OpenLess 里关掉。
-        </p>
-      </div>
+      {!ready && (
+        <div className="setting-row block">
+          <div className="title-sm">怎样接入</div>
+          <ol className="engine-steps">
+            <li>打开 OpenLess → 设置，开启<b>远程输入</b>；识别服务和润色风格保持不变。</li>
+            <li>保持 OpenLess 运行。点声自动读取本机的配对码，不会修改 OpenLess 的任何文件。</li>
+            <li>是否显示实时文字取决于 OpenLess 的远程输入支持；没有实时文字时显示声线，说完后显示定稿。</li>
+          </ol>
+        </div>
+      )}
+      <p className="faint flex items-start gap-1.5 py-3 text-[12px] leading-relaxed">
+        <ShieldCheck size={13} className="mt-[3px] shrink-0" />
+        远程输入在局域网监听，有 6 位配对码保护；点声只连接本机 127.0.0.1，不用时可在 OpenLess 里关掉
+      </p>
     </div>
   );
 }
@@ -468,7 +475,7 @@ function HotkeyForm({ engine, detect, loading, failed, onRetry }: {
 }
 
 function AppState({ app }: { app: HotkeyApp }) {
-  if (app.supported === false) return <span style={{ color: 'var(--warn)' }}>版本过旧{app.version ? ` · ${app.version}` : ''}</span>;
+  if (app.supported === false) return <span style={{ color: 'var(--warn-text)' }}>版本过旧{app.version ? ` · ${app.version}` : ''}</span>;
   if (app.running) return <StatusDot tone="ok">运行中</StatusDot>;
   if (app.installed) return <StatusDot tone="off">{app.builtin ? '系统自带' : '已安装'}</StatusDot>;
   return <span className="faint">未检测到</span>;

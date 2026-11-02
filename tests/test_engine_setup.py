@@ -651,7 +651,10 @@ class CoreEngineEventTests(TempCase):
         self.arm(control)
         core.set_mode('notes')
         control.command('start')
-        wait_for(lambda: EXTERNAL_NOTES_NOTICE in self.emitted('notice'))
+        # 0.12: on the capsule ('refusal'), like any refused press; the main window only without it.
+        wait_for(lambda: [r['reason'] for r in self.emitted('refusal')] == ['external_notes'])
+        self.assertEqual(self.emitted('refusal')[0]['hint'], '笔记请用豆包、百炼或 OpenLess')
+        self.assertNotIn(EXTERNAL_NOTES_NOTICE, self.emitted('notice'))
         self.assertIn('error', self.sounds)
         self.assertNotIn('error', [s['phase'] for s in self.emitted('state')])
         core.set_mode('input')
@@ -765,20 +768,23 @@ class WizardTests(TempCase):
         control = Controller(lambda *value: notes.append(value), FakeBackend(), RecordingCapture)
         self.addCleanup(control.close)
         levels = lambda: [v for k, v in notes if k == 'level']
-        control.command('start')   # paused, no wizard: the usual notice
-        wait_for(lambda: any(k == 'notice' for k, _ in notes))
+        control.command('start')   # paused, no wizard: refused as paused (0.12: a 'refused' event, not a notice)
+        wait_for(lambda: [v['reason'] for k, v in notes if k == 'refused'] == ['paused'])
         notes.clear()
         control.meter(5)
         wait_for(lambda: RecordingCapture.opened)
         meter = RecordingCapture.opened[0]
         self.assertEqual(meter.callback, control._meter_audio, 'a capture only for the meter')
-        self.assertEqual([v for k, v in notes if k == 'meter'], [{'ok': True, 'message': ''}])
+        self.assertEqual([v for k, v in notes if k == 'meter'], [{'ok': True, 'message': '', 'source': 'baseus'}],
+                         'the meter names the pen it listens to')
         meter.callback(SPEECH)
         self.assertEqual(len(levels()), 1)
         self.assertGreater(levels()[0], 0.2)
         control.command('start')   # the wizard shows the key press itself: no "not ready" toast
         time.sleep(0.1)
         self.assertFalse(any(k == 'notice' for k, _ in notes))
+        # Only the wizard's own refusal, which the core keeps off the capsule (no 'paused').
+        self.assertEqual([v['reason'] for k, v in notes if k == 'refused'], ['key_test'])
         self.arm(control)
         self.assertTrue(meter.closed, 'the session capture takes over the microphone')
         session = control.capture
@@ -799,12 +805,13 @@ class WizardTests(TempCase):
         notes = []
 
         def broken(callback, error, target=None):
-            raise RuntimeError('未连接所选设备：倍思 BS-OH085')
+            raise RuntimeError('未连接所选设备：BS-OH085')
         control = Controller(lambda *value: notes.append(value), FakeBackend(), broken)
         self.addCleanup(control.close)
         control.meter(5)
         wait_for(lambda: any(k == 'meter' for k, _ in notes))
-        self.assertEqual([v for k, v in notes if k == 'meter'][0], {'ok': False, 'message': '未连接所选设备：倍思 BS-OH085'})
+        self.assertEqual([v for k, v in notes if k == 'meter'][0],
+                         {'ok': False, 'message': '未连接所选设备：BS-OH085', 'source': 'baseus'})
         self.assertEqual(control.phase, 'disconnected')
         self.assertFalse(control.want_armed)
 
@@ -837,6 +844,9 @@ class WizardTests(TempCase):
     def test_a_key_test_in_step_one_records_nothing_and_its_latch_is_no_lost_start(self):
         backend = FakeBackend()
         core = self.core(backend)
+        # 0.12: with the capsule on the main window says nothing here (the capsule's "BS-OH085 笔麦已关闭"
+        # chip does); without it the main window keeps the controller's own words, checked below.
+        core.prefs_set({'overlay': {'enabled': False}})
         control = core.controller
         self.arm(control)
         core.mic_meter(20)
