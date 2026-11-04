@@ -91,7 +91,12 @@ class _Job:
         if event.get('type') == 'partial':
             self._push({'type': 'partial', 'text': event.get('text') or '', 'offset': 0, 'final': False})
         elif event.get('type') == 'final':
-            self.transcribed = True
+            # A final already dispatched by the ASR can reach here after the watchdog
+            # cancelled its session. Claim it against that terminal decision before typing.
+            with self.backend.events_lock:
+                if self.cancelled.is_set() or self.finished or self.transcribed:
+                    return
+                self.transcribed = True
             threading.Thread(target=self._finish, args=(event.get('text') or '',),
                              name='cloud-finish', daemon=True).start()
         elif event.get('kind') == 'error':
@@ -270,8 +275,13 @@ class CloudBackend(VoiceBackend):
             message = f'网络太慢，{self.label}在 {cap:g} 秒内没能完成识别，本段已取消'
         else:
             return   # connected: still sending a backlog, or the session's own final_timeout runs
+        with self.events_lock:
+            if job.cancelled.is_set() or job.finished or job.transcribed:
+                return
+            job.finished = True
+            self.events.append((job, {'kind': 'error', 'message': message,
+                                     'source': 'cloud', 'engine': job.engine}))
         job.session.cancel()
-        job._push({'kind': 'error', 'message': message}, terminal=True)
 
 
 def create_backend(settings, secret=None, inserter=type_text, corrector=None):

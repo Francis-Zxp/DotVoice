@@ -8,7 +8,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { inTauri, isMock, shell } from '../lib/bridge';
 import { micPhase, roster, TIDEPOOL_BATTERY_NOTE, type RosterItem } from '../lib/devices';
 import { phaseLabel } from '../lib/format';
-import { act, dismissReminder, MODE_INFO, useStore } from '../lib/store';
+import { act, dismissReminder, MODE_INFO, retryCoreConnection, useStore } from '../lib/store';
 import type { Mode } from '../lib/types';
 import { Battery, LensThumb, LiquidSurface, spring, StateMark, Tip, useReducedMotion } from './ui';
 import { LENS } from '../lib/liquidGlass';
@@ -229,30 +229,32 @@ export function ReminderBanner() {
   );
 }
 
-/* The core is not running: why, and a restart. A restart that fails says why here (the core
-   cannot be found or started), not in an unhandled rejection. */
+/* A dead core can restart; exhausted snapshot polling reconnects without stopping a live core. */
 export function CoreBanner() {
   const down = useStore((s) => s.coreDown);
+  const connectionFailed = useStore((s) => s.connectionFailed);
+  const reason = down || (connectionFailed ? '点声核心连接异常，自动重试已结束。' : '');
   const [failed, setFailed] = useState('');
   const [busy, setBusy] = useState(false);
-  useEffect(() => { if (!down) setFailed(''); }, [down]);
+  useEffect(() => { if (!reason) setFailed(''); }, [reason]);
   async function restart() {
     setBusy(true);
     setFailed('');
-    try { await shell.restartCore(); }
-    catch (error) { setFailed(String((error as Error)?.message ?? error) || '没能启动点声核心'); }
+    try { if (down) await shell.restartCore(); else await retryCoreConnection(); }
+    catch (error) { setFailed(String((error as Error)?.message ?? error) || '没能恢复点声核心连接'); }
     finally { setBusy(false); }
   }
   return (
     <AnimatePresence initial={false}>
-      {down && (
+      {reason && (
         <motion.div key="core" className="banner" role="alert" initial={{ opacity: 0, y: -8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }} transition={spring.soft}>
           <span className="banner-ico" data-tone="bad"><AlertTriangle size={15} /></span>
           <span className="min-w-0 flex-1">
-            {down}
-            {failed && <span className="block text-[12.5px]" style={{ color: 'var(--bad-text)' }} data-restart-error>重新启动没有成功：{failed}</span>}
+            {reason}
+            {!down && <span className="block text-[12.5px]">可重新连接；若持续无响应，请从系统托盘退出点声后重新打开。</span>}
+            {failed && <span className="block text-[12.5px]" style={{ color: 'var(--bad-text)' }} data-restart-error>恢复没有成功：{failed}</span>}
           </span>
-          <button className="btn btn-sm" disabled={busy} onClick={restart}><RotateCcw size={13} className={busy ? 'animate-spin' : ''} />重新启动核心</button>
+          <button className="btn btn-sm" disabled={busy} onClick={restart}><RotateCcw size={13} className={busy ? 'animate-spin' : ''} />{down ? '重新启动核心' : '重新连接'}</button>
         </motion.div>
       )}
     </AnimatePresence>

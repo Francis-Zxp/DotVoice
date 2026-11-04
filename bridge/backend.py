@@ -232,6 +232,7 @@ class OpenLessBackend(VoiceBackend):
             # DotVoice types the result (or keeps it). Decided now, as OpenLess fixes its
             # insertion target at start and refuses to change set_insert during a stream.
             local = self._target_mode() if self.insert_text else None
+            window = self._window() if local == 'type' else None
             # Ordered on the same socket before start. This is per-connection, so
             # it does not alter OpenLess shortcuts, settings, or other clients.
             self._write(json.dumps({"type": "set_insert", "value": bool(self.insert_text) and not local}))
@@ -246,7 +247,7 @@ class OpenLessBackend(VoiceBackend):
                     self.session_id, self.sequence, self.local_insert = session_id, 0, local
                     # The window OpenLess would have typed into (it fixes its target at start):
                     # DotVoice types there or nowhere.
-                    self.local_window = self._window() if local == 'type' else None
+                    self.local_window = window
                     return
                 if event.get("type") == "busy":
                     reason = event.get("reason") if isinstance(event.get("reason"), str) else None

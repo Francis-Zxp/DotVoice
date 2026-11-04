@@ -34,6 +34,8 @@ export interface Notice {
 
 interface Store {
   ready: boolean;
+  /** Snapshot retries ran out; a manual reconnect may try again without stopping the core. */
+  connectionFailed: boolean;
   version: string;
   coreDown: string | null;
   /** The core exited and the shell is restarting it by itself (core_exit restarting). */
@@ -135,6 +137,7 @@ async function replayDown(): Promise<void> {
 
 export const useStore = create<Store>((set, get) => ({
   ready: false,
+  connectionFailed: false,
   version: '',
   coreDown: null,
   coreRestarting: false,
@@ -220,6 +223,7 @@ export const useStore = create<Store>((set, get) => ({
   apply(s) {
     set({
       ready: true,
+      connectionFailed: false,
       coreDown: null,
       coreRestarting: false,
       version: s.version,
@@ -388,10 +392,18 @@ function handle(event: string, data: any) {
 
 let notesTurn = 0;
 let started = false;
+let listening: Promise<void>;
 export async function connectCore() {
   if (started) return;
   started = true;
-  const listening = onCore(handle).ready;
+  listening = onCore(handle).ready;
+  await loadSnapshot(listening);
+}
+
+/** Only exhausted polling can be restarted. Reuse the listener and leave any recording alone. */
+export async function retryCoreConnection() {
+  if (!started || !useStore.getState().connectionFailed) return;
+  useStore.setState({ connectionFailed: false });
   await loadSnapshot(listening);
 }
 
@@ -413,7 +425,8 @@ async function loadSnapshot(listening: Promise<void>, tries = 0) {
   } finally {
     inFlight = null;
   }
-  if (snapshot) {
+  // A ready event is a complete, newer snapshot (including after a core restart).
+  if (snapshot && !seen.has('ready')) {
     const now = useStore.getState();
     now.apply(snapshot);
     // Events can overtake the snapshot reply: keep what they wrote (as the capsule does).
@@ -424,14 +437,14 @@ async function loadSnapshot(listening: Promise<void>, tries = 0) {
       ...(seen.has('mode') ? { mode: now.mode, pendingMode: now.pendingMode, tool: now.tool } : {}),
       ...(seen.has('tool') ? { tool: now.tool } : {}),
       ...(seen.has('prefs') ? { prefs: now.prefs } : {}),
-      ...(seen.has('devices') ? { devices: now.devices, selected: now.selected, preference: now.preference } : {}),
+      ...(seen.has('devices') ? { devices: now.devices, selected: now.selected, preference: now.preference, deviceMode: now.deviceMode } : {}),
       ...(seen.has('instances') ? { instances: now.instances } : {}),
       ...(seen.has('tidepool') ? { tidepool: now.tidepool } : {}),
       ...(seen.has('usage') ? { usage: now.usage } : {}),
       ...(seen.has('reminder') ? { reminder: now.reminder } : {}),
       ...(seen.has('app_update') ? { appUpdate: now.appUpdate } : {}),
       ...(seen.has('engine') ? { engine: now.engine } : {}),
-      ...(seen.has('core_exit') || seen.has('fatal') ? { coreDown: now.coreDown, coreRestarting: now.coreRestarting, state: now.state, phaseAt: now.phaseAt } : {}),
+      ...(seen.has('core_exit') || seen.has('fatal') ? { coreDown: now.coreDown, coreRestarting: now.coreRestarting, state: now.state, phaseAt: now.phaseAt, micAt: now.micAt } : {}),
     });
   }
   // Only a core that answered can list them: the page can come up before it runs.
@@ -441,7 +454,7 @@ async function loadSnapshot(listening: Promise<void>, tries = 0) {
     await replayDown();
     if (revision === stateRevision && !useStore.getState().coreDown) {
       const message = tries < 59 ? '点声核心连接异常，正在重试…' : '点声核心连接异常，请稍后重试';
-      useStore.setState((s) => ({ state: { phase: 'error', message }, phaseAt: phaseAt(s, { phase: 'error', message }), micAt: null }));
+      useStore.setState((s) => ({ state: { phase: 'error', message }, phaseAt: phaseAt(s, { phase: 'error', message }), micAt: null, connectionFailed: tries >= 59 }));
       if (!tries && !useStore.getState().ready) useStore.getState().notify(message, 'error');
     }
     if (tries < 59) window.setTimeout(() => { void loadSnapshot(listening, tries + 1); }, 1000);

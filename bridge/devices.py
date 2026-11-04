@@ -7,7 +7,7 @@ PROFILES = {
              'identity': 'VID_0611&PID_3001', 'microphone': 'Ai Pointer',
              # Only 单击切换: the voice key's down and up arrive together (~20-25 ms apart, trace
              # 2026-10-26) and its long press is the firmware air mouse, so 按住说话 cannot work.
-             'validation': '协议适配 · 等待实机验收', 'modes': ['toggle']},
+             'validation': '语音输入已实测', 'modes': ['toggle']},
 }
 
 

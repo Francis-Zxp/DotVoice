@@ -33,6 +33,7 @@ export function useAppearance() {
 export function App() {
   const [page, setPage] = useState<Page>('voice');
   const ready = useStore((s) => s.ready);
+  const startupWaiting = useStore((s) => !s.connectionFailed && (!s.coreDown || s.coreRestarting));
   const mode = useStore((s) => s.mode);
   const setupPending = useStore((s) => s.prefs?.setup?.done === false && !s.smoke);
   const reduced = useAppearance();
@@ -85,7 +86,9 @@ export function App() {
             <AppUpdateBanner />
             {!ready ? (
               <div className="faint grid h-full place-items-center">
-                <span className="flex items-center gap-2 text-[13px]"><Loader2 size={15} className="animate-spin" />正在连接点声核心…</span>
+                <span className="flex items-center gap-2 text-[13px]">{startupWaiting
+                  ? <><Loader2 size={15} className="animate-spin" />正在连接点声核心…</>
+                  : '核心连接未完成，请使用上方操作恢复。'}</span>
               </div>
             ) : (
               <AnimatePresence mode="wait" initial={false} onExitComplete={() => main.current?.scrollTo({ top: 0 })}>

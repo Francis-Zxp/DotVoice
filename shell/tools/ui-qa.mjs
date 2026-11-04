@@ -2058,6 +2058,57 @@ try {
   });
   await broken.close();
 
+  const reconnecting = await browser.newPage({ viewport: { width: 1200, height: 800 }, reducedMotion: 'reduce' });
+  await reconnecting.goto(base + '/');
+  await reconnecting.waitForFunction(() => !!window.__demo?.snap);
+  const reconnectSnapshot = await reconnecting.evaluate(() => ({ ...window.__demo.snap,
+    state: { phase: 'recording', message: '', armed: true }, destination: 'input',
+    live_text: '重新连接后仍在录音', live_source: 'cloud', result: null }));
+  await reconnecting.addInitScript((snapshot) => {
+    const qa = window.__qaConnection = { up: false, calls: [], subscriptions: 0, shell: [] };
+    // Accelerate only the retry delay; no native core, microphone or device is involved.
+    const timeout = window.setTimeout.bind(window);
+    window.setTimeout = (fn, ms, ...args) => timeout(fn, ms === 1000 ? 5 : ms, ...args);
+    window.__DOTVOICE_MOCK__ = {
+      on() { qa.subscriptions++; return () => {}; },
+      async call(method) {
+        qa.calls.push(method);
+        if (method === 'snapshot') {
+          if (!qa.up) throw new Error('点声核心响应超时（预览）');
+          return snapshot;
+        }
+        if (method === 'notes') return { items: [], tags: [], warning: '' };
+        return { ok: true };
+      },
+      async shell(name) {
+        qa.shell.push(name);
+        if (name === 'core_ready') return null;
+        if (name === 'core_status') return { running: true, ready: false, down: null };
+      },
+    };
+  }, reconnectSnapshot);
+  await reconnecting.goto(base + '/');
+  await check('exhausted startup retries offer reconnect, which restores a live recording without restarting it', async () => {
+    const retry = reconnecting.getByRole('button', { name: '重新连接', exact: true });
+    await retry.waitFor({ timeout: 8000 });
+    assert.equal(await reconnecting.getByText('正在连接点声核心…', { exact: true }).count(), 0);
+    // The accelerated retry loop finishes before the original retry toast expires.
+    await reconnecting.evaluate(() => document.querySelectorAll('.toast button[aria-label="关闭提示"]').forEach(button => button.click()));
+    await reconnecting.locator('.toast').waitFor({ state: 'detached' });
+    await reconnecting.screenshot({ path: resolve(shots, 'startup-connection-exhausted.png') });
+    await reconnecting.evaluate(() => { window.__qaConnection.up = true; });
+    await retry.click();
+    await reconnecting.locator('.stage[data-listening="true"]').waitFor();
+    await reconnecting.getByText('重新连接后仍在录音', { exact: false }).first().waitFor();
+    const qa = await reconnecting.evaluate(() => window.__qaConnection);
+    assert.equal(qa.subscriptions, 1, 'reuses the registered listener');
+    assert.equal(qa.calls.filter(method => method === 'snapshot').length, 61);
+    assert.equal(qa.shell.includes('core_restart'), false, 'a live recording is not restarted');
+    await reconnecting.locator('.banner[role="alert"]').waitFor({ state: 'detached' });
+    await reconnecting.screenshot({ path: resolve(shots, 'startup-connection-restored.png') });
+  });
+  await reconnecting.close();
+
   const empty = await browser.newPage({ viewport: { width: 1200, height: 800 }, reducedMotion: 'reduce' });
   await empty.goto(base + '/?devices=none');
   await empty.getByRole('button', { name: '启用语音' }).waitFor();
@@ -2376,6 +2427,7 @@ try {
   await check('the voice line never blanks when recording turns into recognition', async () => {
     await lively.evaluate(() => {
       const frames = window.__qaWave = [];
+      const started = performance.now();
       const sample = () => {
         const c = document.querySelector('.capsule .lg-content canvas');
         let ink = -1;
@@ -2385,7 +2437,8 @@ try {
           for (let i = 3; i < d.length; i += 4) if (d[i] > 30) ink++;
         }
         frames.push({ thinking: !!document.querySelector('.capsule .live-tail.shimmer'), ink });
-        if (frames.length < 1500) requestAnimationFrame(sample);
+        // A 240 Hz display can spend 1500 frames before recognition even starts.
+        if (performance.now() - started < 15000) requestAnimationFrame(sample);
       };
       requestAnimationFrame(sample);
       window.__demo.play('input', { source: 'remote' });
@@ -2395,7 +2448,7 @@ try {
     const first = frames.findIndex((f) => f.thinking);
     assert.ok(first > 0, 'saw the recognition phase');
     const next = frames.slice(first, first + 8);
-    assert.equal(next.filter((f) => f.ink === 0).length, 0, JSON.stringify(frames.slice(Math.max(0, first - 2), first + 8)));
+    assert.ok(next.length === 8 && next.every((f) => f.ink > 0), JSON.stringify(frames.slice(Math.max(0, first - 2), first + 8)));
     await lively.locator('.capsule').waitFor({ state: 'detached', timeout: 6000 });
   });
   await lively.close();

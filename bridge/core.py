@@ -42,7 +42,7 @@ from .updates import UpdateWatch
 from .tidepool import CANCEL_FAILED, CANCEL_UNCONFIRMED, TidepoolAdapter
 from .usage import UsageLedger
 
-VERSION = '0.14.9'
+VERSION = '0.14.10'
 BUSY = ('starting', 'recording', 'processing')
 RESTORE_QUIET = 90  # s: restoring the voice at logon, failed connects make no error cue
 MODES = ('input', 'notes', 'present')
@@ -2310,12 +2310,14 @@ class Core:
                 current = 'usage-pv60.json' if self.preference == 'pv60' else 'usage.json'
                 # Same file (a hold/toggle change): keep the ledger, a fresh copy would lose unsaved usage.
                 ledger = self.ledger if filename == current else UsageLedger(self.runtime / filename)
-                self.controller.select_device(device, mode)
+                # Save before either owner changes. A failed write keeps the old counters and
+                # selection available for retry; a busy controller still keeps its timing phase.
                 try:
-                    self.ledger.tick('disconnected')
+                    self.ledger.tick()
                     self.ledger.save()
                 except OSError:
-                    pass
+                    return {'error': '当前续航记录未能保存，设备未切换，请稍后重试。'}
+                self.controller.select_device(device, mode)
                 self.ledger = ledger
                 self.preference, self.mode, self.pv60_mode = device, mode, chosen
                 saved = {'device': device, 'mode': mode, **({'pv60_mode': chosen} if chosen else {})}

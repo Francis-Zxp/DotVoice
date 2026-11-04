@@ -504,11 +504,10 @@ fn elevation_warning(app: &AppHandle, message: &str) {
 fn offer_elevation_refresh(app: &AppHandle) {
     let Some(copy) = elevation::refresh_status(&app.state::<Arc<CoreClient>>()) else { return; };
     if copy["offer_pending"] != true { return; }
-    protected::remember_offer(&copy);
     let text = elevation_offer_text(&copy);
     let owner = app.get_webview_window("main").and_then(|w|w.hwnd().ok()).map(|h|h.0 as isize).unwrap_or(0);
     let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<_>>();
-    let accepted = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(owner as _, wide(&text).as_ptr(), wide("点声 · 更新管理员组件").as_ptr(), windows_sys::Win32::UI::WindowsAndMessaging::MB_YESNO | windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONQUESTION | windows_sys::Win32::UI::WindowsAndMessaging::MB_DEFBUTTON2) == windows_sys::Win32::UI::WindowsAndMessaging::IDYES };
+    let accepted = elevation_offer_accepted(|| unsafe { windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(owner as _, wide(&text).as_ptr(), wide("点声 · 更新管理员组件").as_ptr(), windows_sys::Win32::UI::WindowsAndMessaging::MB_YESNO | windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONQUESTION | windows_sys::Win32::UI::WindowsAndMessaging::MB_DEFBUTTON2) }, || protected::remember_offer(&copy));
     if !accepted {
         elevation_warning(app, "点声已使用普通模式，可稍后在设置中更新管理员组件。");
         return;
@@ -518,6 +517,14 @@ fn offer_elevation_refresh(app: &AppHandle) {
     tauri::async_runtime::spawn(async move {
         if let Err(error) = elevation_refresh(app.clone()).await { elevation_warning(&app, &error); }
     });
+}
+
+/// Only an explicit No consumes the prompt. A shutdown while it is open, or a
+/// failed MessageBoxW, must leave it available next time; Yes waits for maintenance.
+fn elevation_offer_accepted(ask: impl FnOnce() -> i32, remember: impl FnOnce()) -> bool {
+    let answer = ask();
+    if answer == windows_sys::Win32::UI::WindowsAndMessaging::IDNO { remember(); }
+    answer == windows_sys::Win32::UI::WindowsAndMessaging::IDYES
 }
 
 fn elevation_offer_text(copy: &Value) -> String {
@@ -575,9 +582,12 @@ async fn elevation_refresh(app: AppHandle) -> Result<Value, String> {
     if is_smoke() { return Err("界面自检模式不更改管理员设置。".into()); }
     let copy = tauri::async_runtime::spawn_blocking(|| elevation::status(false)).await.map_err(|e|e.to_string())?;
     let op = elevation_refresh_op(&copy)?;
-    protected::remember_offer(&copy);
     let result = change_elevation(app, op, true).await;
-    if result.as_ref().is_err_and(|e| !elevation::cancelled(e)) { protected::forget_offer(); }
+    if result.is_ok() || result.as_ref().is_err_and(|e| elevation::cancelled(e)) {
+        protected::remember_offer(&copy);
+    } else {
+        protected::forget_offer();
+    }
     result
 }
 
@@ -792,6 +802,26 @@ mod tests {
         assert!(text.starts_with("管理员组件可更新到版本 0.14.6。"));
         assert!(text.contains("选择“否”时，点声以普通权限运行"), "a version mismatch leaves only the local core");
         assert!(!text.contains("继续使用"));
+    }
+
+    #[test]
+    fn an_interrupted_elevation_offer_does_not_consume_the_next_prompt() {
+        let remembered = std::cell::Cell::new(false);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            super::elevation_offer_accepted(|| panic!("shutdown while dialog is open"), || remembered.set(true))
+        }));
+        assert!(result.is_err());
+        assert!(!remembered.get(), "opening a dialog is not a refusal");
+    }
+
+    #[test]
+    fn only_an_explicit_no_is_remembered_before_maintenance_finishes() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IDNO, IDYES};
+        for (answer, accepted, recorded) in [(0, false, false), (IDNO, false, true), (IDYES, true, false)] {
+            let remembered = std::cell::Cell::new(false);
+            assert_eq!(super::elevation_offer_accepted(|| answer, || remembered.set(true)), accepted);
+            assert_eq!(remembered.get(), recorded, "dialog answer {answer}");
+        }
     }
 
     #[test]

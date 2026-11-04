@@ -126,6 +126,41 @@ fn cancelling_maintenance_resumes_one_child_and_quitting_prevents_that_resume() 
 }
 
 #[test]
+fn a_local_stop_drains_queued_output_until_cleanup_finishes() {
+    const CLEANUP: &str = "import json, sys\nfor line in sys.stdin:\n    if json.loads(line)['method'] == 'shutdown':\n        for _ in range(64): print(json.dumps({'event':'notice','data':'x' * 4096}), flush=True)\n        print('cleanup complete', file=sys.stderr, flush=True)\n        break";
+    for maintenance in [false, true] {
+        let (core, _, _app, _scratch) = client(if maintenance { "drain-maintenance" } else { "drain-quit" }, CLEANUP);
+        core.start().unwrap();
+        let child = Process::current(&core);
+        if maintenance {
+            core.maintenance.store(true, Ordering::SeqCst);
+            core.stop_for_switch(Duration::from_secs(2), None).unwrap();
+        } else {
+            core.shutdown(Duration::from_secs(2));
+        }
+        assert!(child.exited());
+        let log = std::fs::read_to_string(core.runtime.join("core.log")).unwrap();
+        assert!(log.contains("cleanup complete"), "the core must finish cleanup itself, not be killed while stdout is blocked (maintenance={maintenance})");
+    }
+}
+
+#[test]
+fn a_waiting_event_reader_can_drain_when_shutdown_takes_ownership() {
+    let (core, _, _app, _scratch) = client("reader-stop-race", IDLE);
+    let owner = core.ownership.lock().unwrap();
+    let reader = Arc::clone(&core);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || { tx.send(reader.message_ownership().is_none()).unwrap(); });
+    // It is a normal reader until a stop takes over, even if it began waiting earlier.
+    assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+    core.quitting.store(true, Ordering::SeqCst);
+    let draining = rx.recv_timeout(Duration::from_secs(1));
+    drop(owner);
+    worker.join().unwrap();
+    assert_eq!(draining, Ok(true), "draining must not wait for the stopping owner to release its lock");
+}
+
+#[test]
 fn a_hung_local_child_is_reaped_before_the_next_owner_starts() {
     let (core, calls, _app, _scratch) = client("hung", "import time\ntime.sleep(30)");
     core.start().unwrap();

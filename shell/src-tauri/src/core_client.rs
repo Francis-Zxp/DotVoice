@@ -483,6 +483,20 @@ impl<R: Runtime> CoreClient<R> {
         Err(message)
     }
 
+    /// A stop owns the process lock while waiting for exit. Readers must keep draining
+    /// both transports then, otherwise a full output pipe prevents the core from exiting.
+    /// Check again while waiting: shutdown can take ownership after a line was read.
+    fn message_ownership(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        loop {
+            if self.quitting.load(Ordering::SeqCst) || self.maintenance.load(Ordering::SeqCst) { return None; }
+            match self.ownership.try_lock() {
+                Ok(owner) => return Some(owner),
+                Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(2)),
+                Err(error) => panic!("core ownership poisoned: {error}"),
+            }
+        }
+    }
+
     fn read_loop(self: Arc<Self>, stdout: impl Read, pid: u32) {
         self.read_stream(stdout, pid, false);
     }
@@ -498,7 +512,7 @@ impl<R: Runtime> CoreClient<R> {
                 Ok(_) => {}
             }
             let Ok(line) = String::from_utf8(bytes) else { break };
-            let _ownership = self.ownership.lock().unwrap();
+            let Some(_ownership) = self.message_ownership() else { continue };
             let current = self.running.lock().unwrap().as_ref().is_some_and(|r|r.child.id()==pid);
             if current {
                 self.receive(parse_line(&line));
@@ -793,7 +807,7 @@ impl<R: Runtime> CoreClient<R> {
             match crate::agent_pipe::try_read_frame(&mut reader, &mut input) {
                 Ok(Some(message)) => {
                     heard = Instant::now();
-                    let _ownership = self.ownership.lock().unwrap();
+                    let Some(_ownership) = self.message_ownership() else { continue };
                     let current = self.remote.lock().unwrap().as_ref().is_some_and(|r|r.peer.pid()==pid);
                     if current {
                         self.receive(parse_line(&message.to_string()));

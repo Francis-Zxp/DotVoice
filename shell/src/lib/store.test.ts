@@ -6,10 +6,12 @@ const bus = vi.hoisted(() => ({
   call: (() => {}) as (...args: any[]) => Promise<any>,
   ready: (() => Promise.resolve(null)) as () => Promise<any>,
   status: (() => Promise.resolve(null)) as () => Promise<any>,
+  subscriptions: 0,
 }));
 vi.mock('./bridge', () => ({
   call: (...args: any[]) => bus.call(...args),
   onCore: (handler: any) => {
+    bus.subscriptions++;
     bus.handler = handler;
     return () => {};
   },
@@ -37,6 +39,7 @@ beforeEach(() => {
   vi.resetModules();
   vi.useFakeTimers();
   bus.handler = null;
+  bus.subscriptions = 0;
   bus.ready = () => Promise.resolve(null);
   bus.status = () => Promise.resolve(null);
   vi.stubGlobal('window', { setTimeout: (f: () => void, ms: number) => setTimeout(f, ms) });
@@ -47,6 +50,41 @@ afterEach(() => {
 });
 
 describe('connectCore', () => {
+  it('does not replace a restarted core ready event with an older in-flight snapshot', async () => {
+    const { connectCore, useStore } = await import('./store');
+    const snapshot = deferred<any>();
+    bus.call = (method: string) => method === 'snapshot' ? snapshot.promise : Promise.resolve(NOTES);
+    const done = connectCore();
+    bus.handler!('ready', snap('recording', { version: 'new-core', destination: 'notes', selected: 'pv60', mode: 'toggle',
+      live_text: '重新连接后的文字', live_source: 'cloud', prefs: { appearance: { theme: 'light' } } }));
+    snapshot.resolve(snap('disconnected', { version: 'old-core' }));
+    await done;
+    expect(useStore.getState()).toMatchObject({ version: 'new-core', state: { phase: 'recording' }, mode: 'notes',
+      selected: 'pv60', deviceMode: 'toggle', liveText: '重新连接后的文字', prefs: { appearance: { theme: 'light' } } });
+  });
+
+  it('keeps the device recording mode received while a snapshot is pending', async () => {
+    const { connectCore, useStore } = await import('./store');
+    const snapshot = deferred<any>();
+    bus.call = (method: string) => method === 'snapshot' ? snapshot.promise : Promise.resolve(NOTES);
+    const done = connectCore();
+    bus.handler!('devices', { devices: [], selected: 'pv60', mode: 'toggle' });
+    snapshot.resolve(snap('idle'));
+    await done;
+    expect(useStore.getState()).toMatchObject({ selected: 'pv60', deviceMode: 'toggle' });
+  });
+
+  it('does not restart the microphone timer from a stale snapshot after the core exited', async () => {
+    const { connectCore, useStore } = await import('./store');
+    const snapshot = deferred<any>();
+    bus.call = (method: string) => method === 'snapshot' ? snapshot.promise : Promise.resolve(NOTES);
+    const done = connectCore();
+    bus.handler!('core_exit', { code: 1, restarting: true });
+    snapshot.resolve(snap('recording'));
+    await done;
+    expect(useStore.getState()).toMatchObject({ state: { phase: 'error' }, micAt: null });
+  });
+
   it('keeps events that overtook the snapshot reply', async () => {
     const { connectCore, useStore } = await import('./store');
     const snapshot = deferred<any>();
@@ -142,8 +180,50 @@ describe('connectCore', () => {
     await vi.advanceTimersByTimeAsync(59000);
     expect(attempts).toBe(60);
     expect(useStore.getState().state).toMatchObject({ phase: 'error', message: '点声核心连接异常，请稍后重试' });
+    expect(useStore.getState().connectionFailed).toBe(true);
     await vi.advanceTimersByTimeAsync(1000);
     expect(attempts).toBe(60);
+  });
+
+  it('can reconnect after retries ran out, without another listener or restarting the live core', async () => {
+    const { connectCore, retryCoreConnection, useStore } = await import('./store');
+    const calls: string[] = [];
+    let up = false;
+    const recovered = deferred<any>();
+    bus.status = () => Promise.resolve({ running: true, ready: false, down: null });
+    bus.call = (method: string) => {
+      calls.push(method);
+      return method === 'snapshot' ? (up ? recovered.promise : Promise.reject(new Error('响应超时'))) : Promise.resolve(NOTES);
+    };
+    await connectCore();
+    await vi.advanceTimersByTimeAsync(59000);
+    expect(useStore.getState()).toMatchObject({ ready: false, coreDown: null, connectionFailed: true });
+    up = true;
+    const retry = retryCoreConnection();
+    await retryCoreConnection(); // a second click cannot create another polling loop
+    expect(useStore.getState().connectionFailed).toBe(false);
+    recovered.resolve(snap('recording', { destination: 'notes', live_text: '还在录音', live_source: 'cloud' }));
+    await retry;
+    expect(useStore.getState()).toMatchObject({ ready: true, connectionFailed: false, state: { phase: 'recording' }, liveText: '还在录音' });
+    expect(bus.subscriptions).toBe(1);
+    expect(calls.filter((method) => method === 'snapshot')).toHaveLength(61);
+    expect(calls.every((method) => method === 'snapshot' || method === 'notes')).toBe(true);
+  });
+
+  it('a current ready event clears an exhausted connection and makes a manual retry unnecessary', async () => {
+    const { connectCore, retryCoreConnection, useStore } = await import('./store');
+    let snapshots = 0;
+    bus.call = (method: string) => {
+      if (method !== 'snapshot') return Promise.resolve(NOTES);
+      snapshots++;
+      return Promise.reject(new Error('响应超时'));
+    };
+    await connectCore();
+    await vi.advanceTimersByTimeAsync(59000);
+    bus.handler!('ready', snap('idle'));
+    await retryCoreConnection();
+    expect(useStore.getState()).toMatchObject({ ready: true, connectionFailed: false });
+    expect(snapshots).toBe(60);
   });
 
   it('loads the notes once the core answers, when the page came up before it', async () => {

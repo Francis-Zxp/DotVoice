@@ -5,13 +5,16 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from bridge import secrets
 
 try:
     from .core_fakes import make_core
+    from .test_bridge import wait_for
 except ImportError:
     from core_fakes import make_core
+    from test_bridge import wait_for
 
 
 class SelectDeviceLedgerTests(unittest.TestCase):
@@ -53,6 +56,37 @@ class SelectDeviceLedgerTests(unittest.TestCase):
         self.assertIn('selected', core.select_device('baseus'))
         self.assertEqual(core.ledger.path.name, 'usage.json')
         self.assertEqual(core.ledger.data['totals']['sessions'], 1)
+
+    def test_failed_save_keeps_the_old_controller_and_unsaved_usage_for_retry(self):
+        core = make_core(self.base)
+        self.addCleanup(core.close)
+        ledger = core.ledger
+        before = (core.preference, core.controller.device, core.mode, core.pv60_mode)
+        ledger.completed()
+        ledger.audio({'audio_seconds': 12.0, 'speech_seconds': 9.0})
+        with patch.object(ledger, 'save', side_effect=OSError('disk full')):
+            result = core.select_device('pv60', 'toggle')
+        self.assertIn('error', result)
+        self.assertIs(core.ledger, ledger)
+        self.assertEqual((core.preference, core.controller.device, core.mode, core.pv60_mode), before)
+        self.assertEqual(ledger.data['totals']['sessions'], 1)
+        self.assertEqual(ledger.data['totals']['speech_seconds'], 9.0)
+        self.assertIn('selected', core.select_device('pv60', 'toggle'))
+        self.assertIn('selected', core.select_device('baseus'))
+        self.assertEqual(core.ledger.data['totals']['sessions'], 1)
+        self.assertEqual(core.ledger.data['totals']['audio_seconds'], 12.0)
+
+    def test_rejected_switch_while_enabled_keeps_armed_duration_running(self):
+        core = make_core(self.base)
+        self.addCleanup(core.close)
+        core.controller.command('arm')
+        wait_for(lambda: core.controller.phase == 'idle' and core.ledger.phase == 'idle')
+        ledger = core.ledger
+        result = core.select_device('pv60', 'toggle')
+        self.assertIn('error', result)
+        self.assertIs(core.ledger, ledger)
+        self.assertEqual(ledger.phase, 'idle')
+        self.assertEqual(core.preference, core.controller.device)
 
 
 if __name__ == '__main__':

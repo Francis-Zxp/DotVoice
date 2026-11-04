@@ -96,7 +96,7 @@ class UsageLedger:
             else:
                 if recovered.exists():
                     self._take_recovered(recovered)
-        self.notice = self.warning  # about the file itself: stays for the session
+        self.notice = '' if self.failed else self.warning  # a pending commit warning ends on success
         self.last_tick = self.monotonic()
         for target in [self.data['totals'], self.data['active']]:
             if target is not None:
@@ -107,7 +107,7 @@ class UsageLedger:
         self.data.setdefault('battery_samples', [])
         self.last_save = self.last_tick
         self.phase = 'disconnected'
-        self.dirty = False
+        self.dirty = self.failed  # a recovery commit may still need a retry
         self.pending = False  # a deferred save (tick(defer=True)) is still due
 
     def _take_recovered(self, recovered):
@@ -129,12 +129,23 @@ class UsageLedger:
         if saved is None:
             self.warning = f'{when} 另存的续航记录 {recovered.name} 无法读取，未并入；该副本已改名为 {kept.name} 保留。'
             return
+        before = copy.deepcopy(self.data)
         self._merge(saved)
         self.dirty = True
         try:
             self.save()
         except OSError:
-            pass  # in memory; written with a later save
+            # Do not retire the recovery after a failed commit: the next start must retry it.
+            # Roll back the in-memory merge too, so a later normal save cannot count it twice.
+            try:
+                kept.rename(recovered)
+            except OSError:
+                self.warning = f'续航记录合并尚未保存；保留在 {kept.name}，本次运行将继续尝试保存。'
+            else:
+                self.data = before
+                self.failed = self.dirty = False
+                self.warning = f'{when} 另存的续航记录未并入：写入失败；{recovered.name} 已保留，下次启动重试。'
+            return
         self.warning = f'已并入 {when} 另存的续航记录（当时 {self.path.name} 无法读取）；该副本已改名为 {kept.name} 保留。'
 
     def _merge(self, saved):

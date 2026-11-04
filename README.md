@@ -1,6 +1,6 @@
-# 点声 DotVoice 0.14.9
+# 点声 DotVoice 0.14.10
 
-修复语音页“最近笔记”在启动时可能显示为空的问题。此版本也包含此前 PV60、管理员兼容、多设备、玻璃界面与窗口行为的改进。详见 [0.14.9 更新说明](RELEASE_0.14.9.md)、[0.14.8](RELEASE_0.14.8.md) 和 [完整验收记录](VALIDATION.md)。
+修复启动状态覆盖、连接失败后的恢复入口、识别超时后迟到输入、管理员窗口输入目标、退出清理和续航记录恢复问题。保留现有界面与设备交互。详见 [0.14.10 更新说明](RELEASE_0.14.10.md) 和 [完整验收记录](VALIDATION.md)。
 
 [下载最新正式版](https://github.com/Francis-Zxp/DotVoice/releases/latest) · [全部版本](https://github.com/Francis-Zxp/DotVoice/releases) · [问题反馈](https://github.com/Francis-Zxp/DotVoice/issues)
 

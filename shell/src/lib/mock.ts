@@ -91,7 +91,7 @@ export function createMock() {
   let meterUntil = 0;
   let pv60Mode: 'hold' | 'toggle' | null = null;  // the user's own PV60 choice, as the core keeps it
   const snap: Snapshot = {
-    version: '0.14.9-preview',
+    version: '0.14.10-preview',
     state: { phase: 'disconnected', message: '', armed: false },
     result: null,
     usage: {
@@ -109,7 +109,7 @@ export function createMock() {
     },
     devices: [
       { id: 'baseus', name: 'BS-OH085', short: 'BS-OH085', present: !noDevices, validation: '长按 / 短按已实测', modes: ['native'], microphone: 'BaseusPresent' },
-      { id: 'pv60', name: 'PV60', short: 'PV60', present: false, validation: '协议适配 · 等待实机验收', modes: ['hold', 'toggle'], microphone: 'Ai Pointer' },
+      { id: 'pv60', name: 'PV60', short: 'PV60', present: false, validation: '语音输入已实测', modes: ['toggle'], microphone: 'Ai Pointer' },
     ],
     instances: noDevices ? [] : sampleInstances(),
     selected: 'baseus', preference: 'auto', mode: 'toggle',
