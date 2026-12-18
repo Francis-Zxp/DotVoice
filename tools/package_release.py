@@ -36,10 +36,21 @@ def skipped(relative):
 
 def source_entries():
     files = ['core_main.py', 'config.json', 'requirements.txt', 'requirements-build.txt', 'build.ps1',
-             'README.md', 'VALIDATION.md', 'ACCEPTANCE.md', 'RELEASE_0.9.6.md', 'RELEASE_0.11.5.md', 'RELEASE_0.11.6.md', 'RELEASE_0.11.7.md', 'RELEASE_0.11.8.md', 'RELEASE_0.11.9.md', 'RELEASE_0.11.10.md', 'RELEASE_0.11.11.md', 'RELEASE_0.12.0.md', 'RELEASE_0.13.0.md', 'RELEASE_0.13.1.md', 'RELEASE_0.14.0.md', 'RELEASE_0.14.1.md', 'RELEASE_0.14.2.md', 'RELEASE_0.14.3.md', 'RELEASE_0.14.4.md', 'RELEASE_0.14.5.md', 'RELEASE_0.14.6.md', 'RELEASE_0.14.7.md', 'RELEASE_0.14.8.md', 'RELEASE_0.14.9.md', 'RELEASE_0.14.10.md', '.gitignore', 'LICENSE',
-             'THIRD_PARTY_PV60.md', 'RELEASING.md', '.gitattributes']
+             'README.md', '.gitignore', 'LICENSE', 'THIRD_PARTY_PV60.md', '.gitattributes',
+             'docs/VALIDATION.md', 'docs/ACCEPTANCE.md', 'docs/RELEASING.md', 'docs/版本历史.md',
+             'docs/releases/RELEASE_0.9.6.md', 'docs/releases/RELEASE_0.11.5.md',
+             'docs/releases/RELEASE_0.11.6.md', 'docs/releases/RELEASE_0.11.7.md',
+             'docs/releases/RELEASE_0.11.8.md', 'docs/releases/RELEASE_0.11.9.md',
+             'docs/releases/RELEASE_0.11.10.md', 'docs/releases/RELEASE_0.11.11.md',
+             'docs/releases/RELEASE_0.12.0.md', 'docs/releases/RELEASE_0.13.0.md',
+             'docs/releases/RELEASE_0.13.1.md', 'docs/releases/RELEASE_0.14.0.md',
+             'docs/releases/RELEASE_0.14.1.md', 'docs/releases/RELEASE_0.14.2.md',
+             'docs/releases/RELEASE_0.14.3.md', 'docs/releases/RELEASE_0.14.4.md',
+             'docs/releases/RELEASE_0.14.5.md', 'docs/releases/RELEASE_0.14.6.md',
+             'docs/releases/RELEASE_0.14.7.md', 'docs/releases/RELEASE_0.14.8.md',
+             'docs/releases/RELEASE_0.14.9.md', 'docs/releases/RELEASE_0.14.10.md']
     entries = [(root / name, Path('DotVoice-source') / name) for name in files]
-    for folder in ['bridge', 'shell', 'tests', 'tools', 'design', 'licenses', 'integrations', 'installer', '.github']:
+    for folder in ['bridge', 'shell', 'tests', 'tools', 'design', 'docs/images', 'licenses', 'integrations', 'installer', '.github']:
         entries += [(p, Path('DotVoice-source') / p.relative_to(root)) for p in (root / folder).rglob('*')
                     if p.is_file() and not skipped(p.relative_to(root)) and p.suffix not in ('.jsonl', '.log')]
     return entries

@@ -126,7 +126,7 @@ Move-Item -LiteralPath (Join-Path $output 'core-build\dotvoice-core') -Destinati
 $coreBuild = [IO.Path]::GetFullPath((Join-Path $output 'core-build'))
 if ([IO.Path]::GetDirectoryName($coreBuild) -ne $output) { throw 'Core build path is invalid' }
 Remove-Item -LiteralPath $coreBuild -Recurse -Force
-Copy-Item config.json,README.md,VALIDATION.md,ACCEPTANCE.md,RELEASE_0.14.10.md,LICENSE,THIRD_PARTY_PV60.md -Destination $app
+Copy-Item config.json,README.md,docs\VALIDATION.md,docs\ACCEPTANCE.md,docs\releases\RELEASE_0.14.10.md,LICENSE,THIRD_PARTY_PV60.md -Destination $app
 Copy-Item -LiteralPath licenses -Destination $app -Recurse -Force
 $integration = Join-Path $app 'integrations\tidepool'
 New-Item -ItemType Directory -Path (Join-Path $integration 'receiver') -Force | Out-Null

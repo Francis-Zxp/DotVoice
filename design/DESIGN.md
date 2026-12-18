@@ -33,7 +33,7 @@
 
 应用本地 redesign-existing-projects 与 ui-ux-pro-max 规范。状态有文字说明、键盘焦点可见、模态框可退出、图表附数字。状态更新不抢编辑框焦点。
 
-tools/ui_qa.cjs 使用 Edge 与假后端检查导航、状态、设备控制、文字安全、记录与窄窗。ui/screens.html 是四态并排预览，明确标注模拟数据，不接麦克风。真实 Windows / Python 通信用 --smoke-ui 检查。实笔验收、笔耗电和续航预测不由截图或构建结果代替；见 VALIDATION.md。
+tools/ui_qa.cjs 使用 Edge 与假后端检查导航、状态、设备控制、文字安全、记录与窄窗。ui/screens.html 是四态并排预览，明确标注模拟数据，不接麦克风。真实 Windows / Python 通信用 --smoke-ui 检查。实笔验收、笔耗电和续航预测不由截图或构建结果代替；见[验收记录](../docs/VALIDATION.md)。
 
 
 ## 0.4 视觉修订

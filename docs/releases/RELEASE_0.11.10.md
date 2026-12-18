@@ -28,4 +28,4 @@
 
 ## 验证范围
 
-Claude 与 Codex 分四轮对 PV60 待命代码做了对抗式审查，确认的问题均已修复并补充测试；每项新测试在修复前的代码上都会失败。Python 837 项、前端 196 项回归通过，浏览器界面 99 项检查通过。实机检查使用与发布版相同的代码（`tools/pv60_voice_check.py`），结果见 VALIDATION.md。
+Claude 与 Codex 分四轮对 PV60 待命代码做了对抗式审查，确认的问题均已修复并补充测试；每项新测试在修复前的代码上都会失败。Python 837 项、前端 196 项回归通过，浏览器界面 99 项检查通过。实机检查使用与发布版相同的代码（`tools/pv60_voice_check.py`），结果见 [VALIDATION.md](../VALIDATION.md)。

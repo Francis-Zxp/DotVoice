@@ -9,4 +9,4 @@
 
 截图使用独立的自检数据目录，保留实际暂停和未连接状态。便签内容是示例，没有使用个人笔记、录音或真实语音服务。透明区域后方使用受控背景。
 
-生成入口为 `DotVoice.exe --smoke`，设置 `DOTVOICE_SMOKE_KEEP=1` 可保留原生 BMP；确认图像内容后无损转换为 PNG。截图用于说明界面，语音和硬件验收见项目根目录 `VALIDATION.md`。
+生成入口为 `DotVoice.exe --smoke`，设置 `DOTVOICE_SMOKE_KEEP=1` 可保留原生 BMP；确认图像内容后无损转换为 PNG。截图用于说明界面，语音和硬件验收见[验收记录](../../../docs/VALIDATION.md)。

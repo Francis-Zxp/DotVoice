@@ -24,6 +24,6 @@
 在更新之前，旧的管理员任务在下次登录时还可能弹一次 Edge 的提示；点「确定」后点声会以普通权限打开。更新时会先停用旧任务，再替换文件。
 
 ## 验证范围
-- 自动化测试全部通过（项数见 VALIDATION.md），包括在本机以普通权限真实创建命名管道、回读它的安全描述符，以及在 Windows PowerShell 5.1 里真实运行安装脚本。
-- 与 Codex 两轮会商后定下方案（会商记录在 `build/review-0.14.4/`）；实现由 Codex 完成，Claude 审查后又改了几处，详见 VALIDATION.md。
+- 自动化测试全部通过（项数见 [VALIDATION.md](../VALIDATION.md)），包括在本机以普通权限真实创建命名管道、回读它的安全描述符，以及在 Windows PowerShell 5.1 里真实运行安装脚本。
+- 与 Codex 两轮会商后定下方案（会商记录在 `build/review-0.14.4/`）；实现由 Codex 完成，Claude 审查后又改了几处，详见 [VALIDATION.md](../VALIDATION.md)。
 - 管理员代理跨权限连接、登录时自动启动，以及管理员窗口在前台时笔的录音键和飞鼠，只有在你确认一次 Windows 管理员提示之后才能在真机上验证。
