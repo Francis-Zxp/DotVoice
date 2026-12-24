@@ -1588,7 +1588,7 @@ try {
     try {
       await page.evaluate((u) => window.__demo.emit('usage', { ...u, active: null }), usage);
       await go(page, '续航');
-      await page.locator('main', { hasText: '说话时长（累计）' }).waitFor({ timeout: 3000 });
+      await page.locator('main', { hasText: '说话（累计）' }).waitFor({ timeout: 3000 });
       assert.match(await page.locator('main').innerText(), /158\s*次完成转写/);
     } finally {
       await page.evaluate((u) => window.__demo.emit('usage', u), usage);
@@ -1794,6 +1794,94 @@ try {
       }
     }
     await page.screenshot({ path: resolve(shots, 'narrow-settings.png') });
+  });
+  // Sample figures are short ("2 天"); a pen in real use showed "1991 小时…" at the default size
+  // (2026-12-25). DotVoice's own words are never cut off, unless a tooltip gives them in full (the
+  // engine's name at the foot of the sidebar). A name the user typed may be.
+  await check('with real, long figures none of DotVoice\'s own words is cut off: every page, engine and wizard step, three window sizes', async () => {
+    const cut = [];
+    const real = await browser.newPage({ viewport: { width: 1120, height: 760 }, reducedMotion: 'reduce' });
+    const scan = async (where, root = '#root') => {
+      await real.waitForTimeout(150);
+      cut.push(...(await real.evaluate((root) => [...document.querySelectorAll(`${root} *`)].filter((el) => {
+        const s = getComputedStyle(el);
+        return el.getClientRects().length && s.visibility !== 'hidden' && s.overflowX === 'hidden' && s.whiteSpace === 'nowrap'
+          && el.scrollWidth > el.clientWidth + 1 && el.innerText?.trim() && !el.closest('[title]')?.title.includes(el.innerText.trim());
+      }).map((el) => `${el.innerText.replace(/\s+/g, ' ').slice(0, 40)} (${el.scrollWidth} in ${el.clientWidth})`), root)).map((text) => `${where}: ${text}`));
+    };
+    const figures = (hours, sessions, running) => real.evaluate(([hours, sessions, running]) => {
+      const { snap, emit } = window.__demo, now = Date.now() / 1000, t = hours * 3600;
+      const active = { ...(snap.usage.active ?? {}), started: now - t, ended: 0, complete: false, sessions, audio_seconds: t, speech_seconds: t };
+      emit('usage', { ...snap.usage, now, active: running ? active : null, totals: { ...snap.usage.totals, sessions, audio_seconds: t, speech_seconds: t },
+        cycles: [0, 1, 2].map((i) => ({ started: now - 86400 * (300 - i * 90), ended: now - 86400 * (217 - i * 90), complete: true, sessions: 1399, endpoint: '10_percent' })) });
+    }, [hours, sessions, running]);
+    try {
+      await real.goto(base);
+      await real.waitForFunction(() => window.__demo);
+      // Every pen key recorded again: the longest wording of the rows.
+      await real.evaluate(() => {
+        const { snap, emit } = window.__demo, own = snap.bindings.devices.baseus;
+        for (const slot of Object.keys(own)) own[slot] = { ...own[slot], label: '自定义 ' + own[slot].fire.join('/').toUpperCase(), default: false };
+        emit('bindings', snap.bindings);
+      });
+      for (const [width, height] of [[880, 620], [1120, 760], [1700, 1000]]) {
+        await real.setViewportSize({ width, height });
+        await figures(1991.5, 1399, true);
+        for (const [label] of PAGES) {
+          await go(real, label);
+          for (const group of label === '设置' ? SETTINGS_TABS.map(([group]) => group) : [null]) {
+            if (group) await settingsTab(real, group);
+            await scan(`${width} ${group ? `${label} / ${group}` : label}`);
+          }
+        }
+        for (const [kind, names] of [['volc', ['豆包语音']], ['dashscope', ['阿里云百炼']], ['openless', ['OpenLess']],
+          ['hotkey', ['微信语音（免手持）', 'Windows 语音输入', '自定义快捷键', '闪电说']]]) {
+          for (const name of names) {
+            await real.evaluate(([kind, name]) => {
+              const { snap, emit } = window.__demo;
+              snap.engine = { kind, label: name, external: kind === 'hotkey' };
+              emit('prefs', { ...snap.prefs, engine: { ...snap.prefs.engine, kind } });
+              emit('engine', snap.engine);
+            }, [kind, name]);
+            await go(real, '语音');
+            await scan(`${width} 语音 (${name})`);
+          }
+          await go(real, '设置');
+          await settingsTab(real, '语音');
+          await scan(`${width} 设置 / 语音 (${kind})`);
+        }
+      }
+      // The three figures of 本轮使用记录, over the widths at which their tiles change.
+      await go(real, '续航');
+      for (const [hours, sessions, running] of [[62.4, 999, true], [99.98, 9999, true], [1991.5, 13990, true], [357.4, 13990, false]]) {
+        await figures(hours, sessions, running);
+        for (let width = 880; width <= 1400; width += 20) {
+          await real.setViewportSize({ width, height: 760 });
+          await real.waitForTimeout(20);
+          cut.push(...await real.evaluate(([width, hours]) => [...document.querySelectorAll('main .stat-label')].flatMap((label) => [
+            ...[...label.parentElement.children].filter((e) => e.scrollWidth > e.clientWidth).map((e) => `${width} 续航 ${hours} h: ${e.innerText.replace(/\s+/g, ' ')} (${e.scrollWidth} in ${e.clientWidth})`),
+            ...(label.getBoundingClientRect().height > 24 ? [`${width} 续航: "${label.innerText}" takes two lines`] : []),
+          ]), [width, hours]));
+        }
+      }
+      // The setup wizard's four steps.
+      for (const [width, height] of [[880, 620], [1120, 760]]) {
+        await real.setViewportSize({ width, height });
+        await real.goto(base + '/?wizard=1');
+        const dialog = real.getByRole('dialog', { name: '配置向导' });
+        await dialog.waitFor();
+        for (let step = 1; step <= 4; step++) {
+          if (step === 2) await real.locator('.choice[data-choice="hotkey"]').first().waitFor();
+          await real.waitForTimeout(400);
+          await scan(`${width} wizard step ${step}`, '.wizard');
+          if (step === 2) await dialog.getByRole('button', { name: '跳过这一步' }).click();
+          else if (step < 4) await dialog.getByRole('button', { name: /下一步/ }).click();
+        }
+      }
+    } finally {
+      await real.close();
+    }
+    assert.deepEqual([...new Set(cut)], []);
   });
   await check('a PV60 whose receiver handshake keeps failing never reads 待命 (B22): amber with an icon, and its chips stay inside the card at 880 px (B30)', async () => {
     const before = await page.evaluate(() => ({ devices: window.__demo.snap.devices, selected: window.__demo.snap.selected, instances: window.__demo.snap.instances }));

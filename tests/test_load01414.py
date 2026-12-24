@@ -6,9 +6,13 @@ keep-awake buffer (100), the agent and the interface polling their pipe every 16
 it the reaction time the user feels. (The controller's loop goes on looking five times a second: at
 once a second it took OpenLess's late messages and its reconnect too slowly for the next dictation.)
 
-Everything runs on fakes: no microphone, speaker or window is opened."""
+Everything runs on fakes: no microphone or window is opened, and of the speaker only one inaudible
+stream for a moment (skipped without an output device)."""
 import ctypes as c
+import importlib.util
+import os
 from pathlib import Path
+from types import SimpleNamespace
 import socket
 import sys
 import threading
@@ -21,6 +25,9 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tests'))
 
 from bridge import audio, tidepool  # noqa: E402
+from bridge.core import Core  # noqa: E402
+from bridge.sounds import KeepAwake  # noqa: E402
+from bridge.wasapi import LoopStream  # noqa: E402
 from test_bridge import wait_for  # noqa: E402
 from test_detail_engines_audio import FakeWinMM  # noqa: E402
 import test_wp2_core  # noqa: E402 (the module: its own tests run there, not here again)
@@ -157,6 +164,134 @@ class ReceiverOwnerTests(unittest.TestCase):
             with mock.patch('bridge.tidepool.udp_port_taken', side_effect=OSError(5, 'no table')):
                 tidepool.probe_udp_owner(port)
             self.assertEqual(run.call_count, 2, 'no table: PowerShell answers as before')
+
+
+class FakeStream:
+    """One kind of keep-awake stream; `kinds.opened` lists the streams in the order they were opened."""
+    refuses = False
+
+    def __init__(self, samples, rate):
+        if self.refuses:
+            raise OSError(-2147023728, 'no output device')
+        self.samples, self.rate, self.feeds, self.closed, self.answer = samples, rate, 0, False, True
+        self.opened.append(self)
+
+    def feed(self):
+        self.feeds += 1
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
+
+    def close(self):
+        self.closed = True
+
+
+class KeepAwakeStreamTests(unittest.TestCase):
+    """The inaudible stream takes 15 s of sound at once and is visited every 5 s (WinMM woke the core a
+    hundred times a second for it); what it is for stays: the device in use now never falls asleep."""
+
+    def setUp(self):
+        self.opened = opened = []
+        self.long = type('Long', (FakeStream,), {'opened': opened})
+        self.loop = type('Loop', (FakeStream,), {'opened': opened})
+        self.awake = KeepAwake()
+        self.awake._streams = lambda: (self.long, self.loop)
+
+    def test_the_long_stream_is_the_first_choice_and_winmm_the_second(self):
+        self.assertTrue(self.awake.start())
+        self.assertEqual([type(s) for s in self.opened], [self.long])
+        self.assertEqual(len(self.opened[0].samples), 2 * self.opened[0].rate, 'one second')
+        self.assertEqual({abs(v) for v in memoryview(self.opened[0].samples).cast('h')}, {0, 1}, 'inaudible, not silent')
+        self.awake.stop()
+        self.assertTrue(self.opened[0].closed)
+        self.long.refuses = True
+        self.assertTrue(self.awake.start())
+        self.assertIs(type(self.awake.handle), self.loop)
+
+    def test_it_is_visited_every_five_seconds(self):
+        self.awake.start()
+        for _ in range(4):
+            self.assertTrue(self.awake.feed())
+        self.assertEqual(self.opened[0].feeds, 0, 'the ticker comes every second')
+        self.awake.next_feed = time.monotonic()
+        for _ in range(4):
+            self.assertTrue(self.awake.feed())
+        self.assertEqual((self.opened[0].feeds, len(self.opened)), (1, 1))
+
+    def test_it_moves_to_another_default_device_or_from_one_that_went(self):
+        for answer in (False, OSError(-2004287484, 'AUDCLNT_E_DEVICE_INVALIDATED')):
+            with self.subTest(answer=answer):
+                self.awake.start()
+                self.awake.started_at -= 600
+                self.assertTrue(self.awake.awake())
+                old = self.awake.handle
+                old.answer, self.awake.next_feed = answer, 0
+                self.assertTrue(self.awake.feed())
+                self.assertTrue(old.closed)
+                self.assertIsNot(self.awake.handle, old)
+                self.assertFalse(self.awake.awake(), 'that one may be asleep: cues keep their lead-in at first')
+
+    def test_without_a_device_it_is_tried_again_in_a_minute(self):
+        self.awake.start()
+        self.opened[0].answer, self.awake.next_feed = OSError('gone'), 0
+        self.long.refuses = self.loop.refuses = True
+        self.assertFalse(self.awake.feed())
+        self.assertFalse(self.awake.running)
+        core = SimpleNamespace(_keep_awake_managed=lambda: True, _keep_awake_wanted=lambda: True, keep_awake=self.awake)
+        due = {'audio': time.monotonic() + 600}
+        Core._tick_keep_awake(core, due)
+        self.assertLessEqual(due['audio'], time.monotonic() + 60, 'not at the next ten-minute refresh')
+        sooner = due['audio'] = time.monotonic() + 5
+        Core._tick_keep_awake(core, due)
+        self.assertEqual(due['audio'], sooner)
+        self.long.refuses = False
+        self.awake.refresh()
+        self.assertTrue(self.awake.feed())
+        self.awake.stop()
+        self.assertTrue(self.awake.feed(), 'switched off: nothing is missing')
+
+    def test_the_real_one_plays_on_and_closes(self):
+        try:
+            stream = LoopStream(b'\1\0\0\0' * 4000, 8000, seconds=2)
+        except OSError as error:
+            self.skipTest(f'no output device here: {error}')
+        try:
+            self.assertGreaterEqual(stream.frames, 2 * 8000)
+            wait_for(lambda: stream.padding() < stream.frames - 800, timeout=5)
+            self.assertTrue(stream.feed(), 'on the default device')
+            self.assertGreater(stream.padding(), stream.frames - 800, 'full again')
+        finally:
+            stream.close()
+        stream.close()
+
+
+class LoadToolTests(unittest.TestCase):
+    """tools/measure_load.py, which these figures come from."""
+
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location('measure_load', Path(__file__).resolve().parents[1] / 'tools/measure_load.py')
+        self.tool = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.tool)
+
+    def test_a_thread_that_ended_is_no_burst_of_switches(self):
+        # A browser process let one pool thread go: its sum fell, and the table said 214 million a second.
+        before = {1: 1000, 2: 5_600_000, 3: 2**32 - 10}
+        self.assertEqual(self.tool.switched(before, {1: 1040, 3: 5, 4: 7}), 40 + 15 + 7, 'on, past the 32 bits, new')
+
+    def test_cpu_comes_from_the_cycles_that_ran(self):
+        # The kernel's CPU times charge whole clock ticks: the core's work in step with the sound read
+        # 2.7 to 3.9 % of a core, and was 0.9 %; audiodg read 3 to 3.7 %, and was 6.6 %.
+        before, start = self.tool.snapshot()[os.getpid()]['cycles'], self.tool.thread_cycles()
+        while self.tool.thread_cycles() - start < 20_000_000:
+            pass
+        ran = self.tool.snapshot()[os.getpid()]['cycles'] - before
+        self.assertGreaterEqual(ran, 20_000_000)
+        self.assertGreater(self.tool.cycle_rate(), 5e8, 'cycles a second')
+
+    def test_it_reads_the_threads_of_a_process(self):
+        me = self.tool.snapshot()[os.getpid()]
+        self.assertIn(threading.get_native_id(), me['switches'])
+        self.assertEqual(len(me['switches']), me['threads'])
 
 
 if __name__ == '__main__':

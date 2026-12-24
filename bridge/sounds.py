@@ -174,23 +174,62 @@ def on_battery():
         return False
 
 
+class WaveLoop:
+    """A looped sound through WinMM, for a device WASAPI refuses: the driver loops one buffer, and
+    WinMM wakes this process a hundred times a second for it. It follows the default device itself."""
+
+    def __init__(self, samples, rate):
+        import ctypes as c
+        import ctypes.wintypes as w
+        from .wasapi import WAVEFORMATEX
+
+        class WAVEHDR(c.Structure):
+            _fields_ = [('lpData', c.c_void_p), ('dwBufferLength', w.DWORD), ('dwBytesRecorded', w.DWORD),
+                        ('dwUser', c.c_size_t), ('dwFlags', w.DWORD), ('dwLoops', w.DWORD),
+                        ('lpNext', c.c_void_p), ('reserved', c.c_size_t)]
+
+        self.winmm, self.size = c.WinDLL('winmm'), c.sizeof(WAVEHDR)
+        format_, self.handle = WAVEFORMATEX(1, 1, rate, rate * 2, 2, 16, 0), c.c_void_p()
+        if self.winmm.waveOutOpen(c.byref(self.handle), w.UINT(0xFFFFFFFF), c.byref(format_), 0, 0, 0) != 0:
+            raise OSError('waveOutOpen')
+        self.buffer = c.create_string_buffer(samples, len(samples))
+        self.header = WAVEHDR(lpData=c.cast(self.buffer, c.c_void_p), dwBufferLength=len(samples))
+        if self.winmm.waveOutPrepareHeader(self.handle, c.byref(self.header), self.size) != 0:
+            self.winmm.waveOutClose(self.handle)
+            raise OSError('waveOutPrepareHeader')
+        self.header.dwFlags |= 0x4 | 0x8  # WHDR_BEGINLOOP | WHDR_ENDLOOP
+        self.header.dwLoops = 0xFFFFFFFF
+        if self.winmm.waveOutWrite(self.handle, c.byref(self.header), self.size) != 0:
+            self.close()
+            raise OSError('waveOutWrite')
+
+    def feed(self):
+        return True
+
+    def close(self):
+        import ctypes as c
+        self.winmm.waveOutReset(self.handle)
+        self.winmm.waveOutUnprepareHeader(self.handle, c.byref(self.header), self.size)
+        self.winmm.waveOutClose(self.handle)
+
+
 class KeepAwake:
     """An inaudible looping stream (±1 LSB dither) that keeps the output device
     awake. Bluetooth speakers and HDMI audio sleep after a few seconds of silence
     and swallow the first ~0.5–1 s when woken, so a lone mode cue went unheard
-    while the next one played. The driver loops one buffer: no CPU work."""
+    while the next one played. The core's ticker feeds it (bridge.wasapi)."""
     RATE = 8000
+    FEED = 5.0  # s between two visits to the stream
 
     def __init__(self):
-        self.handle = None
-        self.header = None
-        self.buffer = None
+        self.handle = None  # the open stream: a LoopStream, or a WaveLoop
         # start/stop/refresh come from the RPC (settings) and ticker threads.
         self.lock = threading.RLock()
         # Switched on (settings): refresh() retries an open that failed (no output device
         # yet at boot, a Bluetooth speaker still connecting, the audio service restarting).
         self.wanted = False
         self.started_at = float('-inf')  # monotonic: when the running stream was opened
+        self.next_feed = float('-inf')
 
     @property
     def running(self):
@@ -209,50 +248,24 @@ class KeepAwake:
     def _start(self):
         if self.handle is not None:
             return True
-        try:
-            import ctypes as c
-            import ctypes.wintypes as w
-        except ImportError:
-            return False
-
-        class WAVEFORMATEX(c.Structure):
-            _fields_ = [('wFormatTag', w.WORD), ('nChannels', w.WORD), ('nSamplesPerSec', w.DWORD),
-                        ('nAvgBytesPerSec', w.DWORD), ('nBlockAlign', w.WORD), ('wBitsPerSample', w.WORD),
-                        ('cbSize', w.WORD)]
-
-        class WAVEHDR(c.Structure):
-            _fields_ = [('lpData', c.c_void_p), ('dwBufferLength', w.DWORD), ('dwBytesRecorded', w.DWORD),
-                        ('dwUser', c.c_size_t), ('dwFlags', w.DWORD), ('dwLoops', w.DWORD),
-                        ('lpNext', c.c_void_p), ('reserved', c.c_size_t)]
-
-        self._types = WAVEFORMATEX, WAVEHDR
-        winmm = c.WinDLL('winmm')
-        self._winmm = winmm
-        fmt = WAVEFORMATEX(1, 1, self.RATE, self.RATE * 2, 2, 16, 0)
-        handle = c.c_void_p()
-        if winmm.waveOutOpen(c.byref(handle), w.UINT(0xFFFFFFFF), c.byref(fmt), 0, 0, 0) != 0:
-            return False
         rng = random.Random(3)
-        samples = bytearray()
-        for _ in range(self.RATE):  # one second, looped by the driver
-            samples += rng.choice((-1, 0, 1)).to_bytes(2, 'little', signed=True)
-        self.buffer = c.create_string_buffer(bytes(samples), len(samples))
-        header = WAVEHDR()
-        header.lpData = c.cast(self.buffer, c.c_void_p)
-        header.dwBufferLength = len(samples)
-        size = c.sizeof(WAVEHDR)
-        if winmm.waveOutPrepareHeader(handle, c.byref(header), size) != 0:
-            winmm.waveOutClose(handle)
-            return False
-        header.dwFlags |= 0x4 | 0x8  # WHDR_BEGINLOOP | WHDR_ENDLOOP
-        header.dwLoops = 0xFFFFFFFF
-        if winmm.waveOutWrite(handle, c.byref(header), size) != 0:
-            winmm.waveOutUnprepareHeader(handle, c.byref(header), size)
-            winmm.waveOutClose(handle)
-            return False
-        self.handle, self.header = handle, header
-        self.started_at = time.monotonic()
-        return True
+        samples = b''.join(rng.choice((-1, 0, 1)).to_bytes(2, 'little', signed=True)
+                           for _ in range(self.RATE))  # one second
+        for kind in self._streams():
+            try:
+                stream = kind(samples, self.RATE)
+            except Exception:  # no output device, mostly; whatever it is, the core goes on without
+                continue
+            self.started_at = time.monotonic()
+            self.next_feed = self.started_at + self.FEED
+            self.handle = stream  # last: awake() takes no lock
+            return True
+        return False
+
+    @staticmethod
+    def _streams():
+        from .wasapi import LoopStream
+        return LoopStream, WaveLoop
 
     def stop(self):
         """Switched off (or quitting)."""
@@ -261,14 +274,25 @@ class KeepAwake:
             self._close()
 
     def _close(self):
-        if self.handle is None:
-            return
-        import ctypes as c
-        winmm = self._winmm
-        winmm.waveOutReset(self.handle)
-        winmm.waveOutUnprepareHeader(self.handle, c.byref(self.header), c.sizeof(self.header))
-        winmm.waveOutClose(self.handle)
-        self.handle = self.header = self.buffer = None
+        stream, self.handle = self.handle, None
+        if stream is not None:
+            stream.close()
+
+    def feed(self):
+        """Every second from the core's ticker; every FEED seconds the stream gets more sound. Another
+        default output device, or a stream that ended with its device: opened again, on a device that
+        may be asleep still (cues get their lead-in for a second). False: wanted, but nothing plays."""
+        with self.lock:
+            if self.handle is not None and time.monotonic() >= self.next_feed:
+                self.next_feed = time.monotonic() + self.FEED
+                try:
+                    if self.handle.feed():
+                        return True
+                except Exception:
+                    pass  # it ended with its device
+                self._close()
+                self._start()
+            return self.handle is not None or not self.wanted
 
     def refresh(self):
         """Reopen so the stream follows a changed default output device; also retries an

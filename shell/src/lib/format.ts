@@ -59,6 +59,13 @@ export function duration(seconds: number | null | undefined) {
   return `${Math.floor(m / 60)} 小时 ${m % 60} 分`;
 }
 
+/** The battery page's totals, in tiles about 90 px wide: from 100 hours on, the time since a full
+    charge (`days`) reads like the past cycles ("83.0 天"), any other total in whole hours. */
+export function longDuration(seconds: number | null | undefined, days = false) {
+  if (seconds == null || !Number.isFinite(seconds) || Math.round(seconds) < 360000) return duration(seconds);
+  return days ? `${(seconds / 86400).toFixed(1)} 天` : `${Math.floor(Math.round(seconds) / 3600)} 小时`;
+}
+
 export function ago(seconds: number, now = Date.now() / 1000) {
   const s = Math.max(0, now - seconds);
   if (s < 45) return '刚刚';
@@ -86,10 +93,21 @@ export const slotLabel: Record<string, string> = {
   airmouse_ctrl: '按住 = Ctrl / 标注', annotate: '演示标注',
 };
 
-export function bindingText(binding?: { source: string; fire?: string[]; vk?: number[]; label: string }) {
-  if (!binding) return '未绑定';
-  const codes = binding.source === 'keyboard'
-    ? (binding.vk ?? []).map((v) => 'VK ' + v.toString(16).toUpperCase().padStart(2, '0'))
-    : (binding.fire ?? []).map((c) => c.toUpperCase());
-  return codes.join(' · ');
+interface KeyBinding { source: string; fire?: string[]; vk?: number[]; label: string }
+
+const bindingCodes = (binding: KeyBinding) => binding.source === 'keyboard'
+  ? (binding.vk ?? []).map((v) => v.toString(16).toUpperCase().padStart(2, '0'))
+  : (binding.fire ?? []).map((c) => c.toUpperCase());
+
+/** The codes that a binding's name does not give already: the core names a learned key by its code
+    ("自定义 72"), and "自定义 72 · 72" would say it twice. */
+export function extraCodes(binding: KeyBinding) {
+  const codes = bindingCodes(binding), name = binding.label?.toUpperCase();
+  if (name && codes.every((code) => name.includes(code))) return '';
+  return codes.map((code) => binding.source === 'keyboard' ? 'VK ' + code : code).join(' · ');
+}
+
+/** A binding in one line: its name and what the name leaves out. */
+export function bindingDetail(binding?: KeyBinding) {
+  return binding ? [binding.label, extraCodes(binding)].filter(Boolean).join(' · ') : '未绑定';
 }

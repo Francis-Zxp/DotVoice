@@ -341,7 +341,7 @@ PROFILES = {
               '快捷键可在微信「设置 → 快捷键」修改。按住式没有取消：松开即提交。',
         sources=('https://m.gmw.cn/2026-03/22/content_1304386825.htm', 'https://www.ithome.com/0/929/065.htm')),
     'wechat_handsfree': Profile(
-        id='wechat_handsfree', name='微信语音输入（免手持）', keys=('LCONTROL', 'LSHIFT', 'LWIN'),
+        id='wechat_handsfree', name='微信语音（免手持）', keys=('LCONTROL', 'LSHIFT', 'LWIN'),
         style='toggle', tap_ms=50, lead_ms=150,
         mic_hint='微信语音输入用 Windows 默认麦克风（未见单独的麦克风选项）：' + _SYSTEM_MIC,
         notes='官方只说「不想一直按住可用 Ctrl + Win + Shift」，未说明如何结束；这里假设再按一次同一组合结束，'

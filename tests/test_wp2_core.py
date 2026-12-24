@@ -841,6 +841,9 @@ class FakeAwake:
     def refresh(self):
         pass
 
+    def feed(self):
+        return True
+
 
 class SlowAwake(FakeAwake):
     """A reopen that takes a while (waveOutOpen on a sleeping Bluetooth speaker)."""

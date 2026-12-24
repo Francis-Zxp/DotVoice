@@ -25,5 +25,8 @@ export default defineConfig({
   test: {
     environment: 'node',
     include: ['src/**/*.test.ts'],
+    // Many tests import the module they test, and the first import compiles it: on a busy PC (or a
+    // slow CI runner) that alone took more than the default 5 seconds.
+    testTimeout: 30_000,
   },
 });

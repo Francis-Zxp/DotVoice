@@ -351,6 +351,7 @@ class Core:
         self.key_log_dirty = False
         self.key_log_start = time.monotonic()
         self.battery_alerted = {}  # receiver id -> alert levels already shown
+        self.ring = None  # the battery figure the pages last had for the pen its ledger follows
         # Several identical receivers: names, battery, which one records (instances.json).
         self.instances = InstanceRegistry(self.runtime / (prefix + 'instances.json'), tree=device_tree)
         self.notes_store = NoteStore(self.runtime / (prefix + 'notes'))
@@ -815,8 +816,21 @@ class Core:
                                                   _broken_off(value.get('interrupted') or ''))}
 
     # -- receivers (several identical pens) ---------------------------------------
+    def pens_view(self):
+        """The pens as the pages list them. A pen has one battery figure everywhere: the one its
+        ledger follows gets the figure of the 续航 page's ring (a small rebound smoothed away)."""
+        pens = self.instances.snapshot()
+        battery, _ = self.ledgers['baseus'].battery_view()
+        if battery:
+            named = battery.get('pen')  # None: a ledger older than that note, or a pen Windows cannot place yet
+            mine = [pen for pen in pens if pen['model'] == 'baseus' and named in (None, pen['id'])]
+            # Only for the very report the ring shows, and only when it is certain whose it is.
+            if len(mine) == 1 and mine[0]['battery'] and mine[0]['battery']['percent'] == battery['raw']:
+                mine[0]['battery']['percent'] = battery['percent']
+        return pens
+
     def _emit_instances(self):
-        self.emit('instances', self.instances.snapshot())
+        self.emit('instances', self.pens_view())
 
     def _sync_active(self, phase):
         """instances[].active follows the pen that is recording; starting stamps last_used."""
@@ -858,7 +872,7 @@ class Core:
             return {'error': '没有找到这支笔'}
         except ValueError as error:
             return {'error': str(error)}
-        listing = self.instances.snapshot()
+        listing = self.pens_view()
         self.emit('instances', listing)
         return {'instances': listing}
 
@@ -1162,10 +1176,16 @@ class Core:
             # single receiver that is always it); a charge cycle stays with the pen it began with.
             if receiver is not None and receiver == self.instances.primary('baseus'):
                 with self.lock:
+                    ledger = self.ledgers['baseus']
                     try:
-                        self.ledgers['baseus'].battery(percent, told_apart(receiver))
+                        ledger.battery(percent, told_apart(receiver))
                     except OSError:
-                        self.ledgers['baseus'].warning = '电量已读取，但本机记录写入失败。'
+                        ledger.warning = '电量已读取，但本机记录写入失败。'
+                    ring = ledger.battery_view()[0]
+                # The smoothed figure can move with a report the list has already (a low reading
+                # is 15 minutes old now): the pages hear of it, or they would differ from the ring.
+                if ring and ring['percent'] != self.ring:
+                    self.ring, appeared = ring['percent'], True
             self._battery_alert(percent, receiver)
         if appeared:
             self._emit_instances()
@@ -1730,9 +1750,14 @@ class Core:
             self.keep_awake_waking = False
 
     def _tick_keep_awake(self, due):
-        """Every second: on battery the stream stops after the pens have been idle a while."""
-        if self._keep_awake_managed() and self._keep_awake_wanted() != self.keep_awake.wanted:
+        """Every second: on battery the stream stops after the pens have been idle a while; one that
+        plays is fed and follows the default output device. None to play on: _tick_audio in a minute."""
+        if not self._keep_awake_managed():
+            return
+        if self._keep_awake_wanted() != self.keep_awake.wanted:
             self._apply_keep_awake()
+        elif not self.keep_awake.feed():
+            due['audio'] = min(due['audio'], time.monotonic() + 60)
 
     def _pen_active(self):
         """Any pen key or movement, an arm (HID / key threads; cheap): a keep-awake stream stopped
@@ -1960,21 +1985,10 @@ class Core:
     # -- queries and settings --------------------------------------------------
     def usage_view(self):
         """The shown pen's ledger, with both pens' newest recordings (the voice page's times)."""
-        data = self.ledger.snapshot()
+        ledger = self.ledger
+        data = ledger.snapshot()
         data['recent_sessions'] = self._recent_sessions()
-        samples = data.get('battery_samples', [])
-        battery = data.get('battery')
-        if battery and battery.get('pen'):
-            # Another receiver of this model reported too: its readings are not this pen's curve.
-            samples = [s for s in samples if s.get('pen') in (None, battery['pen'])]
-        if battery:
-            # Cells rebound a little after rest: keep the 15-minute low unless the
-            # value rose by 5 or more (charging). The raw report stays visible.
-            recent = [s['percent'] for s in samples if 0 <= battery['reported_at'] - s['at'] <= 900]
-            low = min(recent + [battery['percent']])
-            shown = low if battery['percent'] - low < 5 else battery['percent']
-            data['battery'] = {**battery, 'percent': shown, 'raw': battery['percent']}
-        data['battery_samples'] = samples[-48:]
+        data['battery'], data['battery_samples'] = ledger.battery_view()
         data['reduced_motion'] = self.prefs.get('appearance', 'reduced_motion')
         # The 续航 page shows these: usage.json and instances.json (device names) recovery or
         # write failures, which would otherwise only be in the files' own state.
@@ -1986,7 +2000,7 @@ class Core:
         with self.lock:
             return {'version': VERSION, 'state': dict(self.state), 'result': self.result,
                     'usage': self.usage_view(), 'devices': self._devices_view(),
-                    'instances': self.instances.snapshot(),
+                    'instances': self.pens_view(),
                     'selected': self.selected, 'mode': self.mode, 'preference': self.preference,
                     'tidepool': dict(self.tidepool_state), 'last_key': self.last_key,
                     'destination': self.app_mode,

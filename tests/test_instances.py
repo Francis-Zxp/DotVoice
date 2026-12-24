@@ -372,6 +372,64 @@ class CoreRoutingTests(unittest.TestCase):
         core.on_hid(report(B_HID, 0, battery=15))
         self.assertEqual(len([1 for kind, _ in self.events if kind == 'battery_alert']), 1)
 
+    def shown(self, core):
+        """The battery of every pen as the pages get it, by id."""
+        return {rid: pen['battery'] and pen['battery']['percent'] for rid, pen in self.instances(core).items()}
+
+    def test_a_pen_has_one_battery_figure_on_every_page(self):
+        # Seen on the real window (2026-12-25): 88 % in the ring of 续航, 89 % on the card above
+        # it, in the sidebar and on the devices page - for weeks, as long as the pen lay unused.
+        core = self.make()
+        core._devices_changed(found(A_HID))
+        core.on_hid(report(A_HID, 0, battery=88))
+        core.on_hid(report(A_HID, 0, battery=89))  # the cells rebound a little after rest
+        ring = core.usage_view()['battery']
+        self.assertEqual((ring['percent'], ring['raw']), (88, 89))
+        self.assertEqual(self.shown(core), {A_ID: 88})
+        sent = [value for kind, value in self.events if kind == 'instances'][-1]
+        self.assertEqual([pen['battery']['percent'] for pen in sent], [88])
+        self.assertEqual(core.rename_instance(id=A_ID, label='x')['instances'][0]['battery']['percent'], 88)
+        core.on_hid(report(A_HID, 0, battery=100))  # charged: shown at once, in both
+        self.assertEqual((core.usage_view()['battery']['percent'], self.shown(core)), (100, {A_ID: 100}))
+
+    def test_the_pens_list_moves_with_the_ring_when_a_low_reading_grows_old(self):
+        core, now = self.make(), [1000.0]
+        core.ledgers['baseus'].clock = core.instances.clock = lambda: now[0]
+        core._devices_changed(found(A_HID))
+        for at, percent in ((1000, 88), (1010, 89), (1895, 89)):
+            now[0] = float(at)
+            core.on_hid(report(A_HID, 0, battery=percent))
+        self.assertEqual(self.shown(core), {A_ID: 88})
+        lists = lambda: [value for kind, value in self.events if kind == 'instances']
+        now[0] = 1905.0  # ten seconds after the list's last refresh, and the 88 is 15 minutes old
+        core.on_hid(report(A_HID, 0, battery=89))
+        self.assertEqual(core.usage_view()['battery']['percent'], 89)
+        self.assertEqual(lists()[-1][0]['battery']['percent'], 89, 'the pages must be told')
+        told = len(lists())
+        now[0] = 1910.0
+        core.on_hid(report(A_HID, 0, battery=89))
+        self.assertEqual(len(lists()), told, 'nothing moved: nothing is sent')
+
+    def test_only_the_pen_the_ledger_follows_gets_its_figure(self):
+        core = self.make()
+        core._devices_changed(found(A_HID, B_HID))
+        for path, percent in ((A_HID, 80), (B_HID, 40), (A_HID, 81), (B_HID, 41)):
+            core.on_hid(report(path, 0, battery=percent))
+        self.assertEqual(self.shown(core), {A_ID: 80, B_ID: 41})
+        # A ledger written before pens were told apart names none: with two pens it could be either's.
+        core.ledgers['baseus'].data['battery'].pop('pen')
+        self.assertEqual(self.shown(core), {A_ID: 81, B_ID: 41})
+
+    def test_a_ledger_that_names_no_pen_belongs_to_the_only_one(self):
+        core = self.make()
+        core._devices_changed(found(A_HID))
+        core.on_hid(report(A_HID, 0, battery=88))
+        core.on_hid(report(A_HID, 0, battery=89))
+        core.ledgers['baseus'].data['battery'].pop('pen')
+        self.assertEqual(self.shown(core), {A_ID: 88})
+        core.ledgers['baseus'].data['battery']['percent'] = 60  # not this pen's last report
+        self.assertEqual(self.shown(core), {A_ID: 89})
+
     def test_rename_rpc_persists_and_emits(self):
         core = self.make()
         core._devices_changed(found(A_HID, B_HID))

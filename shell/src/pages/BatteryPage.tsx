@@ -3,7 +3,7 @@ import { AlertTriangle, History } from 'lucide-react';
 import { useId, useState } from 'react';
 import { Battery, Glass, InfoTip, PageHeader, SectionTitle, spring } from '../components/ui';
 import { BATTERY_STALE_S, batteryTone, batteryWait, penBattery, penBatteryHint, PV60_BATTERY_NOTE } from '../lib/devices';
-import { ago, clock, duration } from '../lib/format';
+import { ago, clock, longDuration } from '../lib/format';
 import { act, useStore } from '../lib/store';
 import type { Usage } from '../lib/types';
 
@@ -67,11 +67,12 @@ function Spark({ samples }: { samples: Usage['battery_samples'] }) {
 }
 
 /* A span of time ("62 小时 24 分") as figures with small units, the way the batteries read
-   ("76 %"): long spans then fit their tile instead of being cut off. */
+   ("76 %"): long spans then fit their tile instead of being cut off. Units and gaps are in em
+   (13, 4 and 6 px beside a 20 px figure), so the whole shrinks with the figure in a narrow tile. */
 function Span({ text }: { text: string }) {
   const parts = text.split(/\s*(\d+(?:\.\d+)?)\s*/).filter(Boolean);
   return <>{parts.map((part, i) => /^[\d—]/.test(part) ? <span key={i}>{part}</span>
-    : <span key={i} className="stat-unit" style={{ marginRight: i < parts.length - 1 ? 6 : 0 }}>{part}</span>)}</>;
+    : <span key={i} className="stat-unit" style={{ fontSize: '.65em', marginLeft: '.31em', marginRight: i < parts.length - 1 ? '.46em' : 0 }}>{part}</span>)}</>;
 }
 
 /* Each pen reports its own battery; this strip shows all of them at once. */
@@ -175,14 +176,15 @@ export function BatteryPage() {
           </div>
           <div className="relative z-[1] mt-4 grid grid-cols-3 gap-2">
             {[
-              ['满电后经过', active ? duration(usage.now - active.started) : '—', '从首次观察到 100%'],
+              ['满电后经过', active ? longDuration(usage.now - active.started, true) : '—', '从 100% 算起'],
               // No cycle running: the numbers are the totals across cycles, and say so.
-              [active ? '说话时长' : '说话时长（累计）', duration(t.speech_seconds ?? 0), '本地语音检测 · 估计'],
-              [active ? '累计录音' : '录音（累计）', duration(t.audio_seconds ?? 0), `${t.sessions ?? 0} 次完成转写`],
+              [active ? '说话时长' : '说话（累计）', longDuration(t.speech_seconds ?? 0), '本机检测 · 估计'],
+              [active ? '累计录音' : '录音（累计）', longDuration(t.audio_seconds ?? 0), `${t.sessions ?? 0} 次${(t.sessions ?? 0) < 1000 ? '完成' : ''}转写`],
             ].map(([label, value, hint]) => (
-              <div key={label} className="glass-flat min-w-0 px-3.5 py-3">
+              // Inside, a tile is 84 px wide (window 1050) to 96 (1120, the default size) and more.
+              <div key={label} className="glass-flat @container min-w-0 px-3.5 py-3">
                 <div className="stat-label">{label}</div>
-                <div className="num mt-1.5 truncate text-[20px] font-medium tracking-[-.015em]"><Span text={value} /></div>
+                <div className="num mt-1.5 truncate text-[20px] font-medium tracking-[-.015em] @max-[95px]:text-[17px]"><Span text={value} /></div>
                 <div className="stat-sub mt-1">{hint}</div>
               </div>
             ))}
@@ -218,7 +220,7 @@ export function BatteryPage() {
             </div>
           )}
           <p className="faint relative z-[1] mt-4 flex items-center gap-1 text-[11.5px]">电量降到 20% 和 10% 时会各提醒一次
-            <InfoTip label="续航记录" text="飞鼠、激光与软件关闭时的耗电无法分别计量，历史跨度不等于剩余时间。" /></p>
+            <InfoTip label="续航记录" text="从第一次收到 100% 的上报算起；说话时长由本机的语音检测估计。飞鼠、激光与软件关闭时的耗电无法分别计量，历史跨度不等于剩余时间。" /></p>
         </Glass>
       </div>
     </div>

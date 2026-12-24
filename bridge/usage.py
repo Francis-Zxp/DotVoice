@@ -18,6 +18,10 @@ UNREADABLE = (OSError, ValueError, KeyError, TypeError, AssertionError)
 # Counters change slowly: while armed or paused the file is rewritten at most this often, plus
 # at once when the voice is switched on or off and when a recording ends (session()).
 SAVE_EVERY = 600
+# Cells rebound a little after rest: battery_view() keeps the lowest reading of this long,
+# unless the value rose by CHARGED or more.
+REBOUND, CHARGED = 900, 5
+CURVE = 48  # readings the page draws
 ARMED = ('idle', 'starting', 'recording', 'processing')
 LATENCY_KEY = re.compile(r'[a-z][a-z_]{0,31}')
 COUNTERS = ('observed', 'armed', 'recording', 'sessions')
@@ -340,6 +344,21 @@ class UsageLedger:
     @_locked
     def recent_sessions(self):
         return copy.deepcopy(self.data['recent_sessions'])
+
+    @_locked
+    def battery_view(self):
+        """The last battery report as every page shows it (None before the first), and the curve
+        behind it. The figure is the smoothed one; the report itself is `raw`."""
+        battery, samples = self.data['battery'], self.data['battery_samples']
+        if battery and battery.get('pen'):
+            # Another receiver of this model reported too: its readings are not this pen's curve.
+            samples = [s for s in samples if s.get('pen') in (None, battery['pen'])]
+        curve = [dict(s) for s in samples[-CURVE:]]
+        if not battery:
+            return None, curve
+        raw = battery['percent']
+        low = min([s['percent'] for s in samples if 0 <= battery['reported_at'] - s['at'] <= REBOUND] + [raw])
+        return {**battery, 'percent': low if raw - low < CHARGED else raw, 'raw': raw}, curve
 
     @_locked
     def snapshot(self):

@@ -47,7 +47,7 @@ function sampleApps(): HotkeyApp[] {
       notes: '豆包输入法是输入法：只有它是当前输入法时右 Alt 才会唤起语音。按住式没有取消：松开即提交。' },
     { ...base, profile: 'wechat', name: '微信语音输入', keys: ['LCONTROL', 'LWIN'], combo: 'Ctrl + Win', style: 'hold', installed: true, running: true, detected: false, version: '3.9.12', supported: false,
       mic_hint: '微信语音输入用 Windows 默认麦克风（未见单独的麦克风选项）：' + system, notes: '需要微信 4.1.8 或更高版本。按住 Ctrl + Win 说话、松开结束。' },
-    { ...base, profile: 'wechat_handsfree', name: '微信语音输入（免手持）', keys: ['LCONTROL', 'LSHIFT', 'LWIN'], combo: 'Ctrl + Shift + Win', style: 'toggle', installed: true, running: true, detected: false, version: '3.9.12', supported: false,
+    { ...base, profile: 'wechat_handsfree', name: '微信语音（免手持）', keys: ['LCONTROL', 'LSHIFT', 'LWIN'], combo: 'Ctrl + Shift + Win', style: 'toggle', installed: true, running: true, detected: false, version: '3.9.12', supported: false,
       mic_hint: '微信语音输入用 Windows 默认麦克风（未见单独的麦克风选项）：' + system, notes: '官方只说「不想一直按住可用 Ctrl + Win + Shift」，未经实测。' },
   ];
 }

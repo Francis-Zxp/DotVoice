@@ -12,7 +12,7 @@ import { call, onCore, shell } from '../lib/bridge';
 import { baseusPresent } from '../lib/devices';
 import { accelerator, sameAccelerator } from '../lib/hotkey';
 import { elevationView, refreshElevation, type ElevationStatus } from '../lib/elevation';
-import { bindingText, slotLabel } from '../lib/format';
+import { bindingDetail, extraCodes, slotLabel } from '../lib/format';
 import { act, useStore } from '../lib/store';
 import type { Bindings, OverlayAnchor, OverlayMonitor, Prefs, ProbeEvent, Tool, WhisperMode } from '../lib/types';
 import { EngineSection } from './EngineSection';
@@ -385,7 +385,7 @@ function BindingsCard() {
                       {binding ? (
                         <>
                           <span className="font-semibold">{binding.label || '自定义'}</span>
-                          <span className="faint ml-2">{bindingText(binding)}{binding.ignore?.length ? ` · 松开 ${binding.ignore.join('/').toUpperCase()} 忽略` : ''}</span>
+                          <span className="faint ml-2">{[extraCodes(binding), binding.ignore?.length ? `松开 ${binding.ignore.join('/').toUpperCase()} 忽略` : ''].filter(Boolean).join(' · ')}</span>
                           {binding.default && <span className="chip ml-2" style={{ height: 20, fontSize: 11 }}>默认</span>}
                         </>
                       ) : <span className="faint">未绑定</span>}
@@ -580,13 +580,13 @@ function AirMouseCard({ prefs, setPrefs }: { prefs: Prefs; setPrefs: SetPrefs })
       <div className="well my-2" style={{ opacity: prefs.airmouse.enabled ? 1 : .55, transition: 'opacity .3s ease' }}>
         {MOUSE_ROWS.map(({ slot, title, hint, unbound }) => {
           const binding = slot ? baseus[slot] : undefined;
-          const detail = binding ? `${binding.label ? `${binding.label} · ` : ''}${bindingText(binding)} · ${hint}`
+          const detail = binding ? `${bindingDetail(binding)} · ${hint}`
             : slot ? `未绑定 · ${unbound ?? hint}` : hint;
           return (
             <div key={title} data-mouse-row={slot ?? 'grab'} className="binding-row grid items-center gap-3 px-4 py-2"
               style={{ gridTemplateColumns: 'minmax(128px,176px) minmax(0,1fr) auto' }}>
               <span className="truncate text-[13px] font-semibold">{title}</span>
-              <span className={`truncate text-[12px] ${slot && !binding ? '' : 'faint'}`} title={detail}>{detail}</span>
+              <span className={`text-[12px] leading-snug ${slot && !binding ? '' : 'faint'}`}>{detail}</span>
               {slot ? (
                 <div className="flex gap-1">
                   <button className="btn btn-sm" onClick={() => learn(slot)}>录制</button>
@@ -788,11 +788,11 @@ function CapsuleCard({ prefs, setPrefs }: { prefs: Prefs; setPrefs: SetPrefs }) 
           <button className="btn btn-ghost btn-sm" disabled={placing} onClick={resetPosition}>恢复预设位置</button>
         </div>
       </SettingRow>
-      <p className="faint pb-4 text-[12px]">{monitorError || (missing && !loading
+      <p className="faint pb-4 text-[12px]">{monitorError.replace(/[^。！？]$/, '$&。') || (missing && !loading
         ? '所选屏幕未连接，暂用主屏；接回后自动恢复。'
         : scope === 'all' ? '每块屏幕同步显示；固定或收起会同步到所有胶囊。'
           : monitors.some(m => !m.name) ? '无名称的屏幕无法单独记住；仍可在所有屏幕上显示。' : '选择胶囊所在的屏幕和位置。')}
-        {' '}可拖动胶囊调整，各屏分别记住；更换屏幕或预设位置后重新对齐。</p>
+        可拖动胶囊调整，各屏分别记住；更换屏幕或预设位置后重新对齐。</p>
     </Glass>
   );
 }
