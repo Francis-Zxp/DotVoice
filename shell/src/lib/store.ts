@@ -3,6 +3,7 @@ import { call, onCore, shell } from './bridge';
 import { keptToast } from './elevation';
 import { asSource, nextLive } from './liveText';
 import type {
+  NoteList,
   AppUpdate, Bindings, CoreState, Device, DeviceId, DevicePreference, EngineInfo, LearnProgress, LiveSource, Mode, ModeEvent, Note, PenInstance, Prefs,
   ProbeEvent, Reminder, Result, SecretStatus, Snapshot, Tidepool, Tool, Usage, WizardResult,
 } from './types';
@@ -67,6 +68,8 @@ interface Store {
   reminder: Reminder | null;
   appUpdate: AppUpdate | null;
   notes: Note[];
+  /** The core has answered a notes request: until then an empty list means "not known yet". */
+  notesLoaded: boolean;
   tags: string[];
   notesWarning: string;
   /** prefs.json could not be read (settings shows it until a launch reads it again). */
@@ -81,6 +84,10 @@ interface Store {
   engine: EngineInfo;
   /** Saved keys, masked; loaded on demand (settings, wizard). Never the values. */
   secrets: SecretStatus['secrets'] | null;
+  /** The core's count of key changes: a connection test answers for the keys it ran with. */
+  secretsRev: number;
+  /** Goes up with every core that came up (a restarted one knows nothing of the wizard's test mode). */
+  coreStarts: number;
   /** The pen's record key (⑥) was pressed: the wizard's key test. */
   lastKey: { action: string; at: number } | null;
   /** The setup wizard's latest test recording. */
@@ -91,6 +98,7 @@ interface Store {
   openWizard: () => void;
   closeWizard: () => void;
   refreshSecrets: () => Promise<void>;
+  takeSecrets: (status: SecretStatus | null | undefined) => void;
   notify: (text: string, tone?: Notice['tone'], action?: Notice['action']) => void;
   dismiss: (id: number) => void;
   refreshNotes: () => Promise<void>;
@@ -163,6 +171,7 @@ export const useStore = create<Store>((set, get) => ({
   reminder: null,
   appUpdate: null,
   notes: [],
+  notesLoaded: false,
   tags: [],
   notesWarning: '',
   prefsWarning: '',
@@ -174,6 +183,8 @@ export const useStore = create<Store>((set, get) => ({
   lastModeEvent: null,
   engine: OPENLESS_ENGINE,
   secrets: null,
+  secretsRev: 0,
+  coreStarts: 0,
   lastKey: null,
   wizardResult: null,
   meter: null,
@@ -186,9 +197,11 @@ export const useStore = create<Store>((set, get) => ({
   },
   async refreshSecrets() {
     try {
-      const data = await call<SecretStatus>('secret_status');
-      if (data?.secrets) set({ secrets: data.secrets });
+      get().takeSecrets(await call<SecretStatus>('secret_status'));
     } catch { /* an older core: no keys to show */ }
+  },
+  takeSecrets(status) {
+    if (status?.secrets) set((s) => ({ secrets: status.secrets, secretsRev: status.revision ?? s.secretsRev + 1 }));
   },
   notify(text, tone = 'info', action) {
     const id = ++noticeId;
@@ -204,8 +217,22 @@ export const useStore = create<Store>((set, get) => ({
     // Two refreshes can overlap (the page opening, a note just saved): only the newest answer counts.
     const turn = ++notesTurn;
     try {
-      const data = await call<{ items: Note[]; tags: string[]; warning: string }>('notes');
-      if (turn === notesTurn) set({ notes: data.items, tags: data.tags ?? [], notesWarning: data.warning });
+      // A long library comes in several replies, out of one listing. Shown once it is complete, so
+      // that the list never shrinks for a moment.
+      let first = await call<NoteList>('notes');
+      let items = first.items, next = first.next;
+      for (let restarts = 0; next && turn === notesTurn;) {
+        const more = await call<NoteList>('notes', { page: next });
+        if (more.stale && restarts++ < 2) {
+          first = await call<NoteList>('notes');
+          items = first.items;
+          next = first.next;
+          continue;
+        }
+        items = [...items, ...more.items];
+        next = more.next;
+      }
+      if (turn === notesTurn) set({ notes: items, notesLoaded: true, tags: first.tags ?? [], notesWarning: first.warning ?? '' });
     } catch (error) {
       if (turn === notesTurn) get().notify((error as Error)?.message || '笔记列表未能刷新，请重试。', 'error');
     }
@@ -259,6 +286,7 @@ export const useStore = create<Store>((set, get) => ({
 /* Events that arrived while connectCore's snapshot was in flight. */
 let inFlight: Set<string> | null = null;
 let stateRevision = 0;
+let snapshotTurn = 0;
 
 function handle(event: string, data: any) {
   inFlight?.add(event);
@@ -266,7 +294,9 @@ function handle(event: string, data: any) {
   const store = useStore.getState();
   switch (event) {
     case 'ready':
+      snapshotTurn++;  // a complete, newer snapshot: a poll still on its way, or due again, is over
       store.apply(data);
+      useStore.setState((s) => ({ coreStarts: s.coreStarts + 1 }));
       void store.refreshNotes();
       break;
     case 'state':
@@ -324,13 +354,13 @@ function handle(event: string, data: any) {
     case 'empty':
       // A wizard test that heard nothing is shown in the wizard, not as a toast.
       if (data?.test) useStore.setState({ wizardResult: { text: '', test: true, empty: true, at: Date.now() } });
-      else store.notify(data?.message || '没听到说话，本段已取消，没有发给 OpenLess', 'info');
+      else store.notify(data?.message || '没有听到说话，本段已取消，不会输入文字', 'info');
       break;
     case 'engine':
       useStore.setState({ engine: data ?? OPENLESS_ENGINE });
       break;
     case 'secrets':
-      if (data?.secrets) useStore.setState({ secrets: data.secrets });
+      store.takeSecrets(data);
       break;
     case 'key':
       useStore.setState({ lastKey: { action: String(data), at: Date.now() } });
@@ -409,6 +439,7 @@ export async function retryCoreConnection() {
 
 async function loadSnapshot(listening: Promise<void>, tries = 0) {
   const seen = (inFlight = new Set<string>());
+  const turn = snapshotTurn;
   let snapshot: Snapshot | null = null;
   let failed = false;
   try {
@@ -425,8 +456,10 @@ async function loadSnapshot(listening: Promise<void>, tries = 0) {
   } finally {
     inFlight = null;
   }
-  // A ready event is a complete, newer snapshot (including after a core restart).
-  if (snapshot && !seen.has('ready')) {
+  // A ready event is a complete, newer snapshot (including after a core restart): this answer, or
+  // its failure - the request went to the core before that one - changes nothing any more.
+  if (turn !== snapshotTurn) return;
+  if (snapshot) {
     const now = useStore.getState();
     now.apply(snapshot);
     // Events can overtake the snapshot reply: keep what they wrote (as the capsule does).
@@ -452,12 +485,13 @@ async function loadSnapshot(listening: Promise<void>, tries = 0) {
   if (failed) {
     const revision = stateRevision;
     await replayDown();
+    if (turn !== snapshotTurn) return;
     if (revision === stateRevision && !useStore.getState().coreDown) {
       const message = tries < 59 ? '点声核心连接异常，正在重试…' : '点声核心连接异常，请稍后重试';
       useStore.setState((s) => ({ state: { phase: 'error', message }, phaseAt: phaseAt(s, { phase: 'error', message }), micAt: null, connectionFailed: tries >= 59 }));
       if (!tries && !useStore.getState().ready) useStore.getState().notify(message, 'error');
     }
-    if (tries < 59) window.setTimeout(() => { void loadSnapshot(listening, tries + 1); }, 1000);
+    if (tries < 59) window.setTimeout(() => { if (turn === snapshotTurn) void loadSnapshot(listening, tries + 1); }, 1000);
   }
 }
 

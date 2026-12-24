@@ -60,12 +60,32 @@ export const DASHSCOPE_MODELS = [
   { id: 'paraformer-realtime-v2', label: 'Paraformer v2' },
 ] as const;
 
+/** Bailian offers Paraformer in Beijing only: Singapore lists Fun-ASR alone. */
+export function dashscopeModels(region: string) {
+  return DASHSCOPE_MODELS.filter((m) => region !== 'intl' || !m.id.startsWith('paraformer'));
+}
+
+/** The settings patch for another region: a Paraformer choice becomes Fun-ASR in Singapore. */
+export function dashscopeRegion(region: 'cn' | 'intl', model: string) {
+  return region === 'intl' && model.startsWith('paraformer') ? { region, model: 'fun-asr-realtime' } : { region };
+}
+
+export const BAILIAN_KEY_HINT = '在百炼控制台的「API Key」页面创建通用 API Key（sk- 开头），粘贴后保存；'
+  + 'Coding Plan / Token Plan 套餐的 sk-sp- Key 不能用于语音识别，子业务空间的 Key 要先授权模型。';
+
+/** The console of the region the key belongs to. */
+export function bailianConsole(region: string) {
+  return region === 'intl' ? HELP.bailianConsoleIntl : HELP.bailianConsole;
+}
+export const BAILIAN_REGION_HINT = '选创建 Key 时控制台所在的地域：北京与新加坡的 Key 不通用，国际站账号多为新加坡。';
+
 /* Pages that say where the keys come from (the core opens only these). */
 export const HELP = {
   volcDocs: 'https://www.volcengine.com/docs/6561/1354869',
   volcConsole: 'https://console.volcengine.com/',
   bailianKey: 'https://help.aliyun.com/zh/model-studio/get-api-key',
   bailianConsole: 'https://bailian.console.aliyun.com/',
+  bailianConsoleIntl: 'https://modelstudio.console.alibabacloud.com/',
 } as const;
 
 export function secretSet(secrets: SecretStatus['secrets'] | null | undefined, name: SecretName) {

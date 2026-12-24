@@ -32,6 +32,7 @@ Manual check with a real key (read from the environment, never printed):
   set DASHSCOPE_API_KEY=...
   python -m bridge.engines.dashscope --wav sample.wav [--model paraformer-realtime-v2]
 """
+import copy
 import json
 import os
 import re
@@ -61,13 +62,19 @@ REGIONS = {
 # "Nothing to recognise" is an empty result, not a failure.
 EMPTY_CODES = {'NO_VALID_AUDIO_ERROR', 'NO_INPUT_AUDIO_ERROR', 'SUCCESS_WITH_NO_VALID_FRAGMENT',
                'ASR_RESPONSE_HAVE_NO_WORDS'}
+INVALID_KEY = 'API Key 无效（注意北京与新加坡地域的 Key 不通用）'
+# Codes the service names only once it has accepted the key: they tell which region a key belongs to.
+KEY_ACCEPTED = ('Arrearage', 'AccessDenied', 'Model.AccessDenied', 'Workspace.AccessDenied', 'Endpoint.AccessDenied',
+                'AllocationQuota', 'ModelNotFound', 'model_not_found', 'InvalidParameter')
 ERRORS = {
-    'InvalidApiKey': 'API Key 无效（注意北京与新加坡地域的 Key 不通用）',
-    'invalid_api_key': 'API Key 无效（注意北京与新加坡地域的 Key 不通用）',
+    'InvalidApiKey': INVALID_KEY,
+    'invalid_api_key': INVALID_KEY,
     'Arrearage': '阿里云账户已欠费，请充值后重试',
     'AccessDenied': '无权调用该模型（可能未开通、免费额度已用完且未开启付费，或模型已下线）',
-    'AccessDenied.Unpurchased': '尚未开通阿里云百炼服务，请用主账号开通',
+    'AccessDenied.Unpurchased': '尚未开通阿里云百炼服务：请用主账号（或有 AliyunBailianFullAccess 权限的 RAM 账号）登录百炼控制台开通',
     'Model.AccessDenied': '无权调用该模型（子业务空间需要授权）',
+    'Workspace.AccessDenied': '这个 API Key 所在的业务空间无权调用该模型：请用默认业务空间的 Key，或在百炼控制台授权',
+    'Endpoint.AccessDenied': '该模型或快照已下线，请改用 fun-asr-realtime',
     'AllocationQuota.FreeTierOnly': '免费额度已用完，且开启了“仅使用免费额度”',
     'ModelNotFound': '模型名称不正确或未开通',
     'model_not_found': '模型名称不正确或未开通',
@@ -100,6 +107,8 @@ def error_message(code, message):
     message = str(message or '').strip()
     if 'timeout after' in message.lower() or (code == 'RequestTimeOut' and '23' in message):
         return '阿里云百炼：长时间没有收到音频，识别已结束'
+    if 'api-key restrictions' in message.lower():
+        return f'阿里云百炼：这个 API Key 限定了可调用的模型，不含实时语音识别：请在百炼控制台把它的模型范围改为全部或加入该模型。错误码 {code or "AccessDenied"}'
     known = ERRORS.get(code)
     if known is None:
         for prefix, text in ERRORS.items():
@@ -107,7 +116,9 @@ def error_message(code, message):
                 known = text
                 break
     if known:
-        return f'阿里云百炼：{known}' + (f'。错误码 {code}' if code else '')
+        # A refused parameter is named only in the server's own words.
+        detail = f'（{message[:80]}）' if code.startswith('InvalidParameter') and message else ''
+        return f'阿里云百炼：{known}{detail}' + (f'。错误码 {code}' if code else '')
     detail = message[:80]
     return f'阿里云百炼识别失败（{code or "未知错误"}）' + (f'：{detail}' if detail else '')
 
@@ -193,6 +204,7 @@ class DashScopeSession(StreamSession):
         self.started = False
 
     def _failed(self, code, message):
+        self.code = str(code or '')
         if self.sent_auto_hints and not self.started and hint_refusal(code, message):
             raise Retry(error_message(code, message))
         raise EngineError(error_message(code, message))
@@ -239,6 +251,11 @@ class DashScopeSession(StreamSession):
             payload = message.get('payload') or {}
             self._failed(header.get('error_code'), payload.get('message') or header.get('error_message'))
 
+    def closed_error(self, code, reason):
+        if code == 1007:   # documented as "Model not found": a wrong name, or a model not activated
+            return '阿里云百炼：模型名称不正确或该模型服务尚未开通（关闭码 1007）'
+        return super().closed_error(code, reason)
+
     def handshake_error(self, status, body, headers):
         code = message = ''
         try:
@@ -248,6 +265,7 @@ class DashScopeSession(StreamSession):
         except ValueError:
             pass
         if code:
+            self.code = str(code)
             return error_message(code, message)
         if status == 401:
             return '阿里云百炼：API Key 无效（注意北京与新加坡地域的 Key 不通用）'
@@ -308,7 +326,14 @@ class DashScopeASR:
         if not key:
             raise ValueError('阿里云百炼：请填写 API Key（百炼控制台“API Key”页面）')
         if not (key.isascii() and len(key) <= 512 and not any(c.isspace() for c in key)):
-            raise ValueError('阿里云百炼：API Key 格式不正确（不能含空格或中文）')
+            raise ValueError('阿里云百炼：API Key 格式不正确（过长，或含空格、中文）')
+        # Two keys that look like the right one and are refused as invalid: say which they are.
+        if key.startswith('sk-sp-'):
+            raise ValueError('阿里云百炼：这是 Coding Plan / Token Plan 套餐的专属 Key（sk-sp- 开头），只能用于套餐里的大模型，'
+                             '不能用于实时语音识别。请在百炼控制台的「API Key」页面另建一个通用 API Key（sk- 开头）')
+        if re.fullmatch(r'LTAI[A-Za-z0-9]{8,40}', key):
+            raise ValueError('阿里云百炼：这是阿里云的 AccessKey ID（LTAI 开头），不是百炼 API Key。'
+                             '请在百炼控制台的「API Key」页面创建（sk- 开头）')
         model = self.model_name()
         if not re.fullmatch(r'[a-z0-9][a-z0-9._\-]{2,63}', model):
             raise ValueError('阿里云百炼：模型名称格式不正确（例如 fun-asr-realtime）')
@@ -316,6 +341,8 @@ class DashScopeASR:
         # qwen3-asr-flash-realtime speaks a different one, and 8k models reject 16 kHz audio.
         if not re.match(r'(fun-asr|paraformer)[a-z0-9.\-]*realtime', model) or '8k' in model:
             raise ValueError(f'阿里云百炼：不支持模型 {model}（请用 fun-asr-realtime 或 paraformer-realtime-v2）')
+        if self.region == 'intl' and model.startswith('paraformer') and not self.url:
+            raise ValueError('阿里云百炼：Paraformer 只能在北京地域使用；新加坡地域请选 Fun-ASR')
 
     def hints(self, auto=True):
         """language_hints to send: the configured ones, else ["zh"] for Fun-ASR realtime (unless
@@ -352,8 +379,24 @@ class DashScopeASR:
         return DashScopeSession(self, emit)
 
     def probe(self, timeout=12):
-        """User-triggered connection test (sends 0.5 s of silence): (ok, Chinese message)."""
-        return probe(self, timeout)
+        """User-triggered connection test (sends 0.5 s of silence): (ok, Chinese message). A key
+        refused as invalid is tried once in the other region: a Singapore key with 北京 selected
+        (or the reverse) is the commonest setup mistake, and the answer then names the region."""
+        ok, message = probe(self, timeout)
+        if ok or self.url or resolve(self.workspace) or INVALID_KEY not in message:
+            return ok, message
+        twin = copy.copy(self)
+        twin.region = 'intl' if self.region == 'cn' else 'cn'
+        if twin.region == 'intl' and twin.model_name().startswith('paraformer'):
+            twin.model = DEFAULT_MODEL   # only the key is in question; Paraformer is Beijing-only
+        codes = []
+        twin_ok, twin_message = probe(twin, timeout, codes)
+        place = '新加坡' if twin.region == 'intl' else '北京'
+        if twin_ok or any(code.startswith(KEY_ACCEPTED) for code in codes):
+            return False, f'阿里云百炼：这个 API Key 属于{place}地域，请把“地域”改为{place}后再测试'
+        if INVALID_KEY not in twin_message:   # no answer from there says nothing about the key
+            return False, f'{message}。也试了{place}地域，没有得到答复，无法判断 Key 是否属于{place}'
+        return ok, message
 
 
 def main(argv=None):

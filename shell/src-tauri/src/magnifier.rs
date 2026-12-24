@@ -127,6 +127,12 @@ unsafe fn run(ready: std::sync::mpsc::Sender<u32>, quit: Arc<AtomicBool>) {
         instance,
         std::ptr::null(),
     );
+    if lens.is_null() {
+        // InvalidateRect on a null window would repaint every window on the desktop, each frame.
+        DestroyWindow(host);
+        MagUninitialize();
+        return;
+    }
     let mut applied = zoom();
     let mut transform = MAGTRANSFORM { v: [applied, 0.0, 0.0, 0.0, applied, 0.0, 0.0, 0.0, 1.0] };
     MagSetWindowTransform(lens, &mut transform);

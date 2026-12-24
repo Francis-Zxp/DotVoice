@@ -77,6 +77,8 @@ export const shell = {
   overlayAction: (action: unknown) => shellCommand('overlay_action', { action }),
   showMain: () => shellCommand('show_main_window'),
   hideMain: () => shellCommand('hide_main_window'),
+  /** This page has drawn since its window woke (lib/rest). */
+  viewDrawn: () => shellCommand('view_drawn'),
   quit: () => shellCommand('quit_app'),
   /** 兼容管理员权限窗口: state, the switch (UAC + core connection), and a connection retry. */
   elevationStatus: () => shellCommand<ElevationStatus>('elevation_status'),

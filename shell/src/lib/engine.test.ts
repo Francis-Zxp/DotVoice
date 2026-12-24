@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  comboFromCodes, comboParts, comboText, doubaoHint, ENGINE_TONE, ENGINE_TONE_TEXT, engineToneVars, ENGINES, handedTo, hotkeyWarnings, keyText, missing, polishMissing, SECRET, suggestDoubao,
+  comboFromCodes, comboParts, comboText, dashscopeModels, dashscopeRegion, doubaoHint, ENGINE_TONE, ENGINE_TONE_TEXT, engineToneVars, ENGINES, handedTo, hotkeyWarnings, keyText, missing, polishMissing, SECRET, suggestDoubao,
 } from './engine';
 import type { EnginePrefs, SecretStatus } from './types';
 
@@ -126,5 +126,15 @@ describe('shortcut text', () => {
     expect(handedTo('闪电说')).toBe('已交给闪电说');
     expect(handedTo('Typeless')).toBe('已交给 Typeless');
     expect(handedTo('')).toBe('已交给对方软件');
+  });
+});
+
+describe('Bailian regions', () => {
+  it('Singapore offers Fun-ASR only, and a Paraformer choice becomes Fun-ASR there', () => {
+    expect(dashscopeModels('cn').map((m) => m.id)).toEqual(['fun-asr-realtime', 'paraformer-realtime-v2']);
+    expect(dashscopeModels('intl').map((m) => m.id)).toEqual(['fun-asr-realtime']);
+    expect(dashscopeRegion('intl', 'paraformer-realtime-v2')).toEqual({ region: 'intl', model: 'fun-asr-realtime' });
+    expect(dashscopeRegion('intl', 'fun-asr-realtime')).toEqual({ region: 'intl' });
+    expect(dashscopeRegion('cn', 'paraformer-realtime-v2')).toEqual({ region: 'cn' });
   });
 });

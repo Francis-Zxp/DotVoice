@@ -93,6 +93,18 @@ def _code(value):
     return format(value, '02x') if isinstance(value, int) else str(value).lower()
 
 
+class _FixedGesture(ValueError):
+    pass
+
+
+def _check_fixed_gesture(device, codes):
+    if device == 'baseus':
+        if '6b' in codes:
+            raise _FixedGesture('③ 长按固定用作抓起，请换一个键')
+        if '71' in codes:
+            raise _FixedGesture('⑤ 单击是固定的飞鼠手势，请换一个键')
+
+
 def _clean(device, slot, binding):
     if binding is None:
         return None
@@ -118,6 +130,7 @@ def _clean(device, slot, binding):
         raise ValueError('按键码无效')
     if '00' in fire + ignore:
         raise ValueError('中性报告不能绑定')
+    _check_fixed_gesture(device, fire + ignore)
     taken = set(fire + ignore) & RESERVED.get(device, set())
     if taken:
         raise ValueError('录音键属于语音协议，不能改作其它用途')
@@ -175,9 +188,10 @@ def _saved_at(path, form='%Y-%m-%d %H:%M'):
 
 
 def _load(saved):
-    """A bindings file's contents -> (user bindings, labels of hold keys reset once).
+    """Decode saved slots, the fixed gestures to reset, and their migration notices.
     Raises AttributeError for a file of the wrong shape."""
-    user, reset = {device: {} for device in DEVICES}, []
+    user = {device: {} for device in DEVICES}
+    reset, fixed, notices = [], [], []
     version = saved.get('version', 1)
     version = version if isinstance(version, int) else 1
     for device, slots in saved.get('devices', {}).items():
@@ -188,13 +202,21 @@ def _load(saved):
                     continue
                 try:
                     cleaned = _clean(device, slot, binding)
+                except _FixedGesture as exc:
+                    fixed.append((device, slot))
+                    notice = f'旧按键绑定已恢复默认。{exc}。'
+                    if notice not in notices:
+                        notices.append(notice)
+                    continue
                 except ValueError:
                     continue
                 if version < 3 and _mislearned_hold(device, slot, cleaned):
                     reset.append(DEFAULTS.get(device, {}).get(slot, {}).get('label') or slot)
                     continue  # once, when the file is upgraded: back to the default
                 user[device][slot] = cleaned
-    return user, reset
+    if reset:
+        notices.append(HOLD_RESET_NOTICE.format(labels='、'.join(reset)))
+    return user, fixed, notices
 
 
 class Keymap:
@@ -208,10 +230,10 @@ class Keymap:
         self.learning = None
         self.last_fire = {}
         if self.path.exists():
-            reset, problem = [], None
+            notices, problem = [], None
             recovered = self.path.with_name(RECOVERED)
             try:
-                self.user, reset = _load(_read(self.path))
+                notices = self._read_bindings(self.path)
             except OSError:
                 problem = '被其它程序占用，暂时无法读取'
             except (ValueError, AttributeError):
@@ -223,25 +245,38 @@ class Keymap:
                 if recovered.exists():
                     try:
                         saved = _saved_at(recovered)
-                        self.user = _load(_read(recovered))[0]
+                        notices = self._read_bindings(recovered)
                     except (OSError, ValueError, AttributeError):
                         saved = None
                 self.path = recovered
                 using = (f'正在使用之前另存的绑定（bindings-recovered.json，{saved} 保存）' if saved
                          else '本次使用默认值')
-                self.warning = (f'按键绑定文件 bindings.json {problem}：{using}；原文件保留，'
-                                f'修改会保存到 bindings-recovered.json。')
+                notices.insert(0, f'按键绑定文件 bindings.json {problem}：{using}；原文件保留，'
+                                  f'修改会保存到 bindings-recovered.json。')
             else:
-                notices = []
+                reset = bool(notices)
                 if recovered.exists():
                     self._take_recovered(recovered, notices)  # before the save below changes the file time
                 if reset:
-                    notices.append(HOLD_RESET_NOTICE.format(labels='、'.join(reset)))
                     try:
-                        self._save(self.user)  # every other binding exactly as it was
+                        self._save(self.user)
                     except OSError:
                         pass
-                self.warning = ' '.join(notices)
+            self.warning = ' '.join(notices)
+
+    def _read_bindings(self, path, merge=False):
+        changes, fixed, notices = _load(_read(path))
+        if merge:
+            for device, slots in changes.items():
+                for slot, binding in slots.items():
+                    self._release_others(self.user, device, slot, binding)
+                    self.user[device][slot] = binding
+        else:
+            self.user = changes
+        for device, slot in fixed:
+            self.user[device].pop(slot, None)
+            self._release_others(self.user, device, slot, DEFAULTS[device].get(slot))
+        return notices
 
     def _take_recovered(self, recovered, notices):
         """bindings.json reads again, but an earlier session saved its changes to
@@ -253,25 +288,21 @@ class Keymap:
         reason = '早于 bindings.json 的修改'
         try:
             mtime = recovered.stat().st_mtime
-            changes = None
+            merged = False
             if mtime > self.path.stat().st_mtime:
                 try:
-                    changes = _load(_read(recovered))[0]
+                    notices.extend(self._read_bindings(recovered, merge=True))
+                    merged = True
                 except (ValueError, AttributeError):
                     reason = '无法读取'
-            if changes is not None:
-                self.user = user = copy.deepcopy(self.user)  # bindings() reads the merge so far
-                for device, slots in changes.items():
-                    for slot, binding in slots.items():
-                        self._release_others(user, device, slot, binding)
-                        user[device][slot] = binding
-                self._save(user)  # idempotent: if the rename below fails, the next start merges again
+            if merged:
+                self._save(self.user)  # idempotent: if the rename below fails, the next start merges again
             kept = recovered.with_name(f'{recovered.stem}-{time.strftime("%Y%m%d-%H%M%S", time.localtime(mtime))}.json')
             recovered.rename(kept)  # Windows: never over another kept copy
         except OSError:
             return  # still there: looked at again at the next start
         when = time.strftime('%Y-%m-%d %H:%M', time.localtime(mtime))
-        notices.append((f'已并入 {when} 另存的按键修改（当时 bindings.json 无法读取）' if changes is not None else
+        notices.append((f'已并入 {when} 另存的按键修改（当时 bindings.json 无法读取）' if merged else
                         f'{when} 另存的按键绑定 bindings-recovered.json {reason}，未采用')
                        + f'；该副本已改名为 {kept.name} 保留。')
 
@@ -535,6 +566,13 @@ class Keymap:
             self._progress('error', '这是录音键，不能改作其它用途；请换一个键')
             learning['captured'].pop()
             return
+        if source == 'vendor':
+            try:
+                _check_fixed_gesture(learning['device'], (code,))
+            except _FixedGesture as exc:
+                self._progress('error', str(exc))
+                learning['captured'].pop()
+                return
         learning['source'] = source
         learning['started'] = self.clock()
         if learning['step'] == 'tap':

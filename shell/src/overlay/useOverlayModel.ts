@@ -23,6 +23,7 @@ export function useOverlayModel(applyAppearance: (prefs: Snapshot['prefs']) => v
   const publishing = useRef(Promise.resolve());
   const startupEvents = useRef<[string, any][]>([]);
   const stateRevision = useRef(0);
+  const snapshotGeneration = useRef(0);
   const usedStartupCache = useRef(false);
   const controller = layout?.controller;
 
@@ -72,6 +73,8 @@ export function useOverlayModel(applyAppearance: (prefs: Snapshot['prefs']) => v
 
   useEffect(() => {
     let cancelled = false, tries = 0, retry = 0, receivedPrefs = false, coreDown = false;
+    const generation = ++snapshotGeneration.current;
+    const stale = () => cancelled || generation !== snapshotGeneration.current;
     const seen = { mode: false, state: false, tool: false, partial: false, pens: false };
     const applyPrefs = (prefs: Snapshot['prefs']) => {
       applyAppearance(prefs);
@@ -89,7 +92,14 @@ export function useOverlayModel(applyAppearance: (prefs: Snapshot['prefs']) => v
       if (controller == null) { if (event !== 'level') startupEvents.current.push([event, data]); return; }
       const at = Date.now();
       if (event === 'level') { pushLevel(data); return; }
-      if (event === 'ready') { stateRevision.current++; coreDown = false; receivedPrefs = true; init(data); Object.assign(seen, { mode: true, state: true, tool: true, partial: true, pens: true }); return; }
+      if (event === 'ready') {
+        // A complete ready snapshot supersedes this poll, including its pending retries.
+        snapshotGeneration.current++;
+        clearTimeout(retry);
+        stateRevision.current++; coreDown = false; receivedPrefs = true; init(data);
+        Object.assign(seen, { mode: true, state: true, tool: true, partial: true, pens: true });
+        return;
+      }
       if (event === 'prefs') { receivedPrefs = true; applyPrefs(data); return; }
       if (!controller) return;
       if (event === 'mode') seen.mode = true;
@@ -115,7 +125,7 @@ export function useOverlayModel(applyAppearance: (prefs: Snapshot['prefs']) => v
       else if (event === 'elevated') dispatch({ type: 'elevated' });
       else if (event === 'partial') dispatch({ type: 'partial', text: String(data.text ?? ''), source: data.source });
       else if (event === 'result') dispatch({ type: 'result', destination: data.destination, text: data.text, at: at / 1000, skipped: !!data.note_skipped,
-        empty: !!data.empty_text, noteError: !!data.note_error, envelope: data.envelope, external: data.external ? String(data.app || '对方软件') : undefined, notTyped: data.not_typed ? String(data.not_typed) : undefined, copied: !!data.copied });
+        empty: !!data.empty_text, noteError: !!data.note_error, envelope: data.envelope, external: data.external ? String(data.app || '对方软件') : undefined, notTyped: data.not_typed ? String(data.not_typed) : undefined, copied: !!data.copied, interrupted: !!data.interrupted });
     };
     const stop = onCore(receive);
     if (controller == null) return () => { cancelled = true; stop(); };
@@ -127,10 +137,11 @@ export function useOverlayModel(applyAppearance: (prefs: Snapshot['prefs']) => v
         receivedPrefs = false;
       }
       await stop.ready;  // an event sent before the listener existed would be lost
-      if (cancelled) return;
+      if (stale()) return;
       let snapshot: Snapshot | undefined;
       let failed = false;
-      try { snapshot = await call<Snapshot>('snapshot'); stateRevision.current++; } catch {
+      try { snapshot = await call<Snapshot>('snapshot'); } catch {
+        if (stale()) return;
         failed = true;
         if (!stateRevision.current && !usedStartupCache.current) {
           usedStartupCache.current = true;
@@ -138,7 +149,8 @@ export function useOverlayModel(applyAppearance: (prefs: Snapshot['prefs']) => v
           if (!stateRevision.current) snapshot = cached;
         }
       }
-      if (cancelled) return;
+      if (stale()) return;
+      if (!failed) stateRevision.current++;
       if (snapshot) {
         // Merge only fields for which no newer event arrived while this request was pending.
         if (!receivedPrefs) applyPrefs(snapshot.prefs);
@@ -150,7 +162,7 @@ export function useOverlayModel(applyAppearance: (prefs: Snapshot['prefs']) => v
       const revision = stateRevision.current;
       if (controller && !saidDown && !seen.state) {
         const status = await shell.status().catch(() => undefined);
-        if (cancelled) return;
+        if (stale()) return;
         if (revision === stateRevision.current && status && !status.running && status.down?.message) {
           saidDown = true;
           dispatch({ type: 'state', phase: 'disconnected', at: Date.now(), message: status.down.message });

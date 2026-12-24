@@ -1,6 +1,6 @@
 [package]
 name = "dotvoice"
-version = "0.14.10"
+version = "0.14.14"
 description = "点声 DotVoice desktop shell"
 edition = "2021"
 publish = false
@@ -16,6 +16,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tokio = { version = "1", features = ["sync", "time"] }
+# The versions wry itself uses (rest.rs: a web view that may stop drawing).
+webview2-com = "0.39"
+windows-core = "0.62"
 windows-sys = { version = "0.59", features = [
   "Wdk_Foundation",
   "Wdk_Storage_FileSystem",
@@ -44,6 +47,8 @@ windows-sys = { version = "0.59", features = [
 [dev-dependencies]
 # tauri::test (a mock runtime) for unit tests; no extra crates.
 tauri = { version = "2", features = ["test"] }
+# A second desktop stands for the one at logon that has no Explorer yet (elevation.rs tests).
+windows-sys = { version = "0.59", features = ["Win32_System_StationsAndDesktops"] }
 
 [profile.release]
 codegen-units = 1

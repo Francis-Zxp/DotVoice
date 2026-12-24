@@ -32,7 +32,7 @@ use windows_sys::Win32::UI::Shell::{
     ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, GetShellWindow, GetWindowThreadProcessId, SW_HIDE,
+    AllowSetForegroundWindow, FindWindowW, GetShellWindow, GetWindowThreadProcessId, SW_HIDE,
     MessageBoxW, MB_OK, MB_ICONERROR,
 };
 
@@ -746,6 +746,63 @@ pub fn shell_token() -> Result<HANDLE, AdminError> {
     }
 }
 
+/// `attempt` until it succeeds, or its last error once `limit` has passed.
+fn keep_trying<T, E>(limit: Duration, pause: Duration, mut attempt: impl FnMut() -> Result<T, E>) -> Result<T, E> {
+    let until = Instant::now() + limit;
+    loop {
+        match attempt() {
+            Ok(value) => return Ok(value),
+            Err(error) if Instant::now() + pause >= until => return Err(error),
+            Err(_) => std::thread::sleep(pause),
+        }
+    }
+}
+
+fn shell_up() -> bool { unsafe { !GetShellWindow().is_null() } }
+
+fn taskbar_up() -> bool { unsafe { !FindWindowW(wide("Shell_TrayWnd").as_ptr(), null()).is_null() } }
+
+/// How long this session's desktop took to come up: zero when it was there already (any start but
+/// the one at logon), None when it is still missing after `limit`. The taskbar follows Explorer's
+/// desktop window at once (a replaced shell may have none: ten seconds at most), and takes its
+/// icons a moment later (`settle`): an icon refused by then would be missing all session.
+fn wait_for_desktop(limit: Duration, settle: Duration) -> Option<Duration> {
+    if shell_up() { return Some(Duration::ZERO); }
+    let began = Instant::now();
+    let poll = Duration::from_millis(200);
+    keep_trying(limit, poll, || shell_up().then_some(()).ok_or(())).ok()?;
+    let _ = keep_trying(Duration::from_secs(10), poll, || taskbar_up().then_some(()).ok_or(()));
+    std::thread::sleep(settle);
+    Some(began.elapsed())
+}
+
+/// The agent opens the interface with the desktop's ordinary token. The logon task runs before
+/// Explorer has made that desktop (real PC, 2026-11-30: the agent asked 0.3 s after explorer.exe was
+/// created), and up to 0.14.10 it gave up there: with 兼容管理员权限窗口 on, DotVoice never came up
+/// at logon. So the desktop is waited for, and a start that fails is tried again for a while (the
+/// Secondary Logon service behind it starts on demand). With the wait it took, for the log.
+pub fn open_interface(exe: &Path, args: &[String], limit: Duration) -> Result<(Interface, Duration), String> {
+    let waited = wait_for_desktop(limit, Duration::from_secs(2));
+    let retry = Duration::from_secs(if waited == Some(Duration::ZERO) { 5 } else { 30 });
+    match keep_trying(retry, Duration::from_secs(1), || start_medium(exe, args)) {
+        Ok(handle) => Ok((Interface(handle), waited.unwrap_or(limit))),
+        Err(_) if waited.is_none() => Err(format!("登录后 {} 秒内没有等到 Windows 桌面", limit.as_secs())),
+        Err(AdminError::Failed(error)) => Err(error),
+        Err(AdminError::Cancelled) => Err("已取消".into()),
+    }
+}
+
+/// The interface an agent has opened.
+pub struct Interface(HANDLE);
+impl Interface {
+    /// Its exit code once it has ended.
+    pub fn exit_code(&self) -> Option<u32> {
+        let mut code = 0u32;
+        unsafe { (WaitForSingleObject(self.0, 0) == WAIT_OBJECT_0 && GetExitCodeProcess(self.0, &mut code) != 0).then_some(code) }
+    }
+}
+impl Drop for Interface { fn drop(&mut self) { unsafe { CloseHandle(self.0); } } }
+
 pub fn start_medium(exe: &Path, args: &[String]) -> Result<HANDLE, AdminError> {
     let token = shell_token()?;
     unsafe {
@@ -846,7 +903,8 @@ fn run_as_admin(params: &str, owner: isize) -> Result<u32, AdminError> {
         let got = GetExitCodeProcess(info.hProcess, &mut code);
         CloseHandle(info.hProcess);
         if waited != WAIT_OBJECT_0 || got == 0 {
-            return Err(AdminError::Failed("管理员操作没有在规定时间内完成，设置未更改".into()));
+            // Closing the handle does not stop the helper: it may still finish, so never claim nothing changed.
+            return Err(AdminError::Failed("管理员操作 5 分钟内没有完成，结果待确认：请稍后在设置里查看管理员组件的状态".into()));
         }
         Ok(code)
     }
@@ -1016,6 +1074,77 @@ mod tests {
             if duplicated != 0 { CloseHandle(primary); }
             assert_eq!((duplicated, error), (0, 1346), "ERROR_BAD_IMPERSONATION_LEVEL");
         }
+    }
+
+    #[test]
+    fn a_start_is_tried_again_until_it_works_or_its_time_is_up() {
+        let (mut tries, began) = (0, Instant::now());
+        let outcome = keep_trying(Duration::from_secs(5), Duration::from_millis(10), || { tries += 1; if tries < 4 { Err("not yet") } else { Ok(tries) } });
+        assert_eq!(outcome, Ok(4));
+        assert!(began.elapsed() < Duration::from_secs(2));
+        let mut tries = 0;
+        let outcome: Result<(), _> = keep_trying(Duration::from_millis(120), Duration::from_millis(30), || { tries += 1; Err(tries) });
+        assert_eq!(outcome, Err(tries), "the last error is the one reported");
+        assert!((3..=5).contains(&tries), "{tries}");
+        assert_eq!(keep_trying(Duration::ZERO, Duration::from_secs(60), || Err::<(), _>("once")), Err("once"), "no time still means one try, and no nap");
+    }
+
+    /// The logon task of 2026-11-30 ran before Explorer had its desktop window. A desktop nobody
+    /// ever sees stands for that moment: no shell window, no taskbar, until this test makes one.
+    #[test]
+    fn at_logon_the_missing_desktop_is_waited_for() {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        use windows_sys::Win32::System::StationsAndDesktops::{CloseDesktop, CreateDesktopW, GetThreadDesktop, SetThreadDesktop, HDESK};
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, UnregisterClassW, WNDCLASSW};
+        assert_eq!(wait_for_desktop(Duration::ZERO, Duration::from_secs(60)), Some(Duration::ZERO), "a desktop that is up is never waited for");
+        let name = wide(&format!("dotvoice-test-{}", std::process::id()));
+        let desktop = unsafe { CreateDesktopW(name.as_ptr(), null(), null(), 0, 0x1000_0000, null()) } as isize;
+        if desktop == 0 { return; } // a session that may not make desktops
+        let on_it = move |work: fn()| std::thread::spawn(move || {
+            assert_ne!(unsafe { SetThreadDesktop(desktop as HDESK) }, 0);
+            work();
+        }).join().unwrap();
+        on_it(|| {
+            assert!(!shell_up() && !taskbar_up());
+            // What ended every logon start up to 0.14.10: no desktop, so no token, at once.
+            assert!(matches!(shell_token(), Err(AdminError::Failed(error)) if error.contains("没有找到")));
+            let began = Instant::now();
+            assert_eq!(wait_for_desktop(Duration::from_millis(500), Duration::ZERO), None);
+            assert!(began.elapsed() >= Duration::from_millis(250) && began.elapsed() < Duration::from_secs(3), "{:?}", began.elapsed());
+        });
+        on_it(|| {
+            // Explorer arriving 700 ms later: its desktop window, then its taskbar.
+            let here = unsafe { GetThreadDesktop(GetCurrentThreadId()) } as isize;
+            let (done, waiting) = std::sync::mpsc::channel::<()>();
+            let explorer = std::thread::spawn(move || unsafe {
+                assert_ne!(SetThreadDesktop(here as HDESK), 0);
+                std::thread::sleep(Duration::from_millis(700));
+                let user32 = GetModuleHandleW(wide("user32.dll").as_ptr());
+                let set_shell: unsafe extern "system" fn(HWND) -> i32 = std::mem::transmute(GetProcAddress(user32, c"SetShellWindow".as_ptr().cast()).unwrap());
+                let window = |class: &str| CreateWindowExW(0, wide(class).as_ptr(), null(), 0, 0, 0, 1, 1, null_mut(), null_mut(), null_mut(), null());
+                let desktop = window("STATIC");
+                assert!(!desktop.is_null() && set_shell(desktop) != 0);
+                std::thread::sleep(Duration::from_millis(300));
+                let name = wide("Shell_TrayWnd");
+                let mut class: WNDCLASSW = std::mem::zeroed();
+                class.lpfnWndProc = Some(DefWindowProcW);
+                class.lpszClassName = name.as_ptr();
+                assert_ne!(RegisterClassW(&class), 0);
+                let taskbar = window("Shell_TrayWnd");
+                assert!(!taskbar.is_null());
+                let _ = waiting.recv_timeout(Duration::from_secs(30)); // the windows die with their thread
+                DestroyWindow(taskbar);
+                DestroyWindow(desktop);
+                UnregisterClassW(name.as_ptr(), null_mut());
+            });
+            let waited = wait_for_desktop(Duration::from_secs(10), Duration::from_millis(50)).expect("the desktop came up");
+            assert!(waited >= Duration::from_millis(950) && waited < Duration::from_secs(5), "desktop, taskbar, and a moment: {waited:?}");
+            assert!(shell_up() && taskbar_up());
+            drop(done);
+            explorer.join().unwrap();
+        });
+        unsafe { CloseDesktop(desktop as HDESK); }
     }
 
     #[test]

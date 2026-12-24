@@ -1199,6 +1199,51 @@ try {
     assert.ok((await page.locator('#set-engine').innerText()).includes('局域网监听'), 'OpenLess LAN note');
   });
 
+  // 0.14.13: OpenLess 2.0.5 keeps its settings in its database, which 0.14.12 could not read: it then
+  // said remote input was off and unpaired. Unreadable settings claim nothing; a live connection says on.
+  await check('OpenLess settings that cannot be read: never "未开", and "已开启" once connected', async () => {
+    const unread = await browser.newPage({ viewport: { width: 1200, height: 800 }, reducedMotion: 'reduce' });
+    try {
+      await unread.goto(base + '/?openless=unread');
+      await go(unread, '设置');
+      await settingsTab(unread, '语音');
+      const section = unread.locator('#set-engine');
+      await section.locator('text=读不到远程输入设置').waitFor();
+      const text = await section.innerText();
+      assert.ok(!text.includes('远程输入未开') && !text.includes('远程输入未配对'), 'nothing claimed that cannot be read');
+      assert.equal(await unread.locator('.engine-card[data-engine="openless"]', { hasText: '运行中 · 远程输入未开' }).count(), 0);
+      await unread.evaluate(() => window.__demo.state('idle'));   // armed: connected to OpenLess
+      await section.getByRole('button', { name: '刷新' }).click();
+      await section.locator('text=远程输入已开启').waitFor();
+      assert.equal(await section.locator('.engine-steps').count(), 0, 'connected: the how-to steps aside');
+    } finally {
+      await unread.close();
+    }
+  });
+
+  // 0.14.13 (F4): while a key saves, its field is read-only. A key typed over it then was wiped by the
+  // save's success, and 测试连接 tested the first key.
+  await check('a key field is read-only while its key saves', async () => {
+    const slow = await browser.newPage({ viewport: { width: 1200, height: 800 }, reducedMotion: 'reduce' });
+    try {
+      await slow.goto(base + '/?slowsave=1');
+      await go(slow, '设置');
+      await settingsTab(slow, '语音');
+      await slow.locator('.engine-card[data-engine="volc"]').click();
+      const field = slow.getByLabel('豆包 API Key');
+      await field.fill('vk-qa-first-0123456789');
+      await field.press('Enter');
+      await slow.locator('[data-secret="volc.api_key"][data-saving]').waitFor();
+      assert.equal(await field.getAttribute('readonly'), '', 'read-only while saving');
+      await field.press('End');
+      await slow.keyboard.type('XYZ');
+      assert.equal(await field.inputValue(), 'vk-qa-first-0123456789', 'nothing typed over it');
+      await slow.locator('[data-secret="volc.api_key"] .secret-mask', { hasText: '6789' }).waitFor();
+    } finally {
+      await slow.close();
+    }
+  });
+
   await check('豆包语音: a saved key is shown masked only, 测试连接 answers inline, then it becomes the engine', async () => {
     await settingsTab(page, '语音');
     const raw = 'vk-qa-RAW-0123456789abcdef';
@@ -1223,10 +1268,14 @@ try {
   await check('阿里云百炼 and 润色: model / region switches, custom polish shows URL, model, key and prompt', async () => {
     await settingsTab(page, '语音');
     await page.locator('.engine-card[data-engine="dashscope"]').click();
-    await page.locator('[role="group"][aria-label="百炼地域"]').getByRole('button', { name: '新加坡' }).click();
-    await page.waitForFunction(() => window.__demo.snap.prefs.engine.dashscope.region === 'intl');
-    await page.locator('[role="group"][aria-label="百炼模型"]').getByRole('button', { name: 'Paraformer v2' }).click();
+    const models = page.locator('[role="group"][aria-label="百炼模型"]');
+    await models.getByRole('button', { name: 'Paraformer v2' }).click();
     await page.waitForFunction(() => window.__demo.snap.prefs.engine.dashscope.model === 'paraformer-realtime-v2');
+    // Paraformer is Beijing-only: Singapore switches to Fun-ASR and no longer offers it.
+    await page.locator('[role="group"][aria-label="百炼地域"]').getByRole('button', { name: '新加坡' }).click();
+    await page.waitForFunction(() => window.__demo.snap.prefs.engine.dashscope.region === 'intl'
+      && window.__demo.snap.prefs.engine.dashscope.model === 'fun-asr-realtime');
+    assert.equal(await models.getByRole('button', { name: 'Paraformer v2' }).count(), 0, 'no Paraformer in Singapore');
     const polish = page.locator('[role="group"][aria-label="润色方式"]');
     await polish.getByRole('button', { name: '自定义' }).click();
     for (const label of ['润色 Base URL', '润色模型', '润色 API Key', '自定义润色提示词']) await page.getByLabel(label).waitFor();
@@ -2123,6 +2172,22 @@ try {
     assert.equal(await link.locator('dd').innerText(), '未连接');
     await empty.screenshot({ path: resolve(shots, 'devices-empty.png') });
   });
+  await check('no receiver: the voice switched on waits for a pen, and nothing is called an error', async () => {
+    await go(empty, '语音');
+    await empty.getByRole('button', { name: '启用语音' }).click();
+    await empty.locator('.status-pill', { hasText: '等待插笔' }).waitFor({ timeout: 3000 });
+    await empty.locator('main', { hasText: '等待插入翻页笔' }).waitFor();
+    await empty.getByRole('button', { name: '暂停语音' }).waitFor();
+    await empty.waitForTimeout(700);
+    const words = await empty.locator('#root').innerText();
+    for (const wrong of ['异常', '没有接通', '重试']) assert.ok(!words.includes(wrong), wrong);
+    const spoken = (await empty.locator('main').innerText()).replace(/\s/g, '');
+    for (const want of ['还没有插入翻页笔', '插上接收器']) assert.ok(spoken.includes(want), spoken);
+    await empty.screenshot({ path: resolve(shots, 'voice-waiting-for-pen.png') });
+    await empty.getByRole('button', { name: '暂停语音' }).click();
+    await empty.locator('.status-pill', { hasText: '已暂停' }).waitFor({ timeout: 3000 });
+    await go(empty, '设备');
+  });
   await check('no receiver with a paired pen: the card stays dimmed and 未连接, with no empty guidance or sidebar row', async () => {
     await empty.evaluate(() => window.__demo.setInstances([
       { id: 'baseus:3f9a12c0', model: 'baseus', label: '会议室', present: false, battery: { percent: 76, reported_at: Date.now() / 1000 - 3600 }, last_used: null, active: false },
@@ -2452,6 +2517,189 @@ try {
     await lively.locator('.capsule').waitFor({ state: 'detached', timeout: 6000 });
   });
   await lively.close();
+
+  // 0.14.12: keys, long note libraries, a recognition that broke off, the note that was clicked.
+  const recent = await browser.newPage({ viewport: { width: 1200, height: 800 }, reducedMotion: 'reduce' });
+  const recentErrors = [];
+  recent.on('pageerror', (e) => recentErrors.push(e.message));
+  await recent.goto(base);
+  await recent.locator('.nav-item').first().waitFor();
+  const key = (name) => recent.evaluate((n) => window.__demo.secrets[n] ?? '', name);
+  const engineCard = async (kind) => { await recent.locator(`.engine-card[data-engine="${kind}"]`).click(); await recent.waitForTimeout(250); };
+  const bailian = recent.locator('[data-secret="dashscope.api_key"]');
+  await check('a first API key survives the eye button and another card; a replacement typed half way changes nothing', async () => {
+    await go(recent, '设置');
+    await settingsTab(recent, '语音');
+    await engineCard('dashscope');
+    await recent.getByLabel('百炼 API Key').fill('sk-first-000000001234');
+    await bailian.getByRole('button', { name: '显示输入' }).click();
+    await engineCard('volc');
+    await recent.waitForFunction(() => window.__demo.secrets['dashscope.api_key'] === '••••1234', null, { timeout: 3000 });
+    await engineCard('dashscope');
+    await bailian.getByRole('button', { name: '更换' }).click();
+    await recent.getByLabel('百炼 API Key').fill('sk-half-typed-999999');
+    await engineCard('volc');
+    await recent.waitForTimeout(300);
+    assert.equal(await key('dashscope.api_key'), '••••1234', 'the working key is still there');
+  });
+  await check('a key the core refuses stays in its field, and 测试连接 does not answer for the old one', async () => {
+    await engineCard('dashscope');
+    const tests = await called(recent, 'engine_test');
+    await bailian.getByRole('button', { name: '更换' }).click();
+    await recent.getByLabel('百炼 API Key').fill('sk with spaces');
+    await recent.locator('[data-test="dashscope"] .btn').click();
+    await recent.locator('.toast, [role="status"]', { hasText: '密钥格式不正确' }).first().waitFor({ timeout: 3000 });
+    await recent.waitForTimeout(900);
+    assert.equal(await called(recent, 'engine_test'), tests, 'nothing was tested');
+    assert.equal(await recent.locator('[data-test="dashscope"] .test-result').count(), 0);
+    assert.equal(await recent.getByLabel('百炼 API Key').inputValue(), 'sk with spaces', 'there to be corrected');
+    assert.equal(await key('dashscope.api_key'), '••••1234');
+  });
+  await check('a test answer goes with the key it was for, also when the new one looks the same', async () => {
+    await recent.getByLabel('百炼 API Key').fill('sk-second-11111111234');
+    await recent.locator('[data-test="dashscope"] .btn').click();   // saves what is typed, then tests it
+    const ok = recent.locator('[data-test="dashscope"] .test-result[data-tone="ok"]');
+    await ok.waitFor({ timeout: 4000 });
+    await bailian.getByRole('button', { name: '更换' }).click();
+    await recent.getByLabel('百炼 API Key').fill('sk-third-222222221234');
+    await bailian.getByRole('button', { name: '保存' }).click();
+    await bailian.locator('.secret-mask', { hasText: '1234' }).waitFor();
+    await ok.waitFor({ state: 'detached', timeout: 2000 });
+  });
+  await check('the wizard tests its own fields, never a draft left in the settings page behind it; a restarted core is told at once', async () => {
+    await bailian.getByRole('button', { name: '更换' }).click();
+    await recent.getByLabel('百炼 API Key').fill('sk-left-behind-777777');
+    await recent.getByRole('button', { name: '重新运行配置向导' }).click();
+    const dialog = recent.locator('.wizard');
+    await dialog.waitFor();
+    await dialog.getByRole('button', { name: /下一步/ }).click();
+    await dialog.locator('.choice[data-choice="dashscope"] .choice-head').click();
+    await dialog.locator('[data-test="dashscope"] .btn').click();
+    await dialog.locator('[data-test="dashscope"] .test-result').waitFor({ timeout: 4000 });
+    assert.equal(await key('dashscope.api_key'), '••••1234');
+    await recent.evaluate(() => { window.__demo.forget(); window.__demo.emit('ready', structuredClone(window.__demo.snap)); });
+    await recent.waitForFunction(() => window.__demo.leases().testing, null, { timeout: 2000 });
+    await recent.keyboard.press('Escape');
+    await dialog.waitFor({ state: 'detached', timeout: 4000 });
+  });
+  await check('the note clicked in 最近笔记 opens, not the newest', async () => {
+    await go(recent, '语音');
+    const rows = recent.locator('[data-recent-note]');
+    const id = await rows.nth(2).getAttribute('data-recent-note');
+    await rows.nth(2).click();
+    await recent.locator(`[data-note-detail="${id}"]`).waitFor({ timeout: 3000 });
+    assert.equal(await recent.locator('[data-note-id][aria-current="true"]').getAttribute('data-note-id'), id);
+    await go(recent, '语音');
+    await go(recent, '笔记');   // by the sidebar: the newest, as always
+    const newest = await recent.locator('[data-note-id]').first().getAttribute('data-note-id');
+    await recent.locator(`[data-note-detail="${newest}"]`).waitFor({ timeout: 3000 });
+  });
+  await check('a library that comes in several replies is listed and searched whole; a second tag keeps the first', async () => {
+    const oldest = await recent.evaluate(() => {
+      const text = '前面的话。'.repeat(30);
+      const made = Array.from({ length: 9 }, (_, i) => ({ id: String(i).repeat(32), created: 1000 - i, tags: [], title: `很早的笔记 ${i}`, source: text, text: i === 8 ? text + '独一无二的词' : text }));
+      window.__demo.library([...window.__demo.library(), ...made], 4);
+      return made[8].id;
+    });
+    await go(recent, '语音');
+    await go(recent, '笔记');
+    const total = await recent.evaluate(() => window.__demo.library().length);
+    await recent.waitForFunction((n) => document.querySelectorAll('[data-note-id]').length === n, total, { timeout: 4000 });
+    const box = recent.getByRole('textbox', { name: '搜索笔记' });
+    await box.fill('独一无二的词');
+    await recent.waitForFunction(() => document.querySelectorAll('[data-note-id]').length === 1, null, { timeout: 3000 });
+    const detail = recent.locator(`[data-note-detail="${oldest}"]`);
+    await detail.waitFor();
+    for (const tag of ['甲', '乙']) {
+      await detail.getByRole('button', { name: '标签', exact: true }).click();
+      await detail.getByLabel('新标签').fill(tag);
+      await recent.keyboard.press('Enter');
+      await detail.locator('.chip', { hasText: '#' + tag }).waitFor({ timeout: 3000 });
+      await recent.waitForTimeout(300);
+    }
+    assert.deepEqual(await recent.evaluate((id) => window.__demo.library().find((n) => n.id === id).tags, oldest), ['甲', '乙']);
+    await box.fill('');
+  });
+  await check('a note whose recognition broke off says so in the list, in the note and on the voice page', async () => {
+    const id = 'f'.repeat(32);
+    await recent.evaluate((id) => {
+      const now = Date.now() / 1000;
+      window.__demo.library([{ id, created: now, tags: [], title: '说到一半的想法', source: '说到一半的想法', text: '说到一半的想法', duration: 42, interrupted: true }, ...window.__demo.library()]);
+      window.__demo.state('processing');
+      window.__demo.emit('result', { text: '说到一半的想法', seconds: 0.4, envelope: [], destination: 'notes', note_id: id, interrupted: '与豆包语音的连接中断，本段未完成' });
+      window.__demo.emit('note_saved', { id });
+      window.__demo.state('idle');
+    }, id);
+    await go(recent, '语音');
+    await recent.locator('.floating', { hasText: '识别中断，只保存了已识别的部分' }).waitFor({ timeout: 4000 });
+    await recent.waitForTimeout(400);
+    await recent.screenshot({ path: resolve(shots, 'note-interrupted-voice.png') });
+    await recent.locator(`[data-recent-note="${id}"]`).click();
+    await recent.locator(`[data-note-detail="${id}"] [data-note-interrupted]`).waitFor({ timeout: 3000 });
+    assert.equal(await recent.locator(`[data-note-id="${id}"] [title*="识别中断"]`).count(), 1);
+    await recent.waitForTimeout(300);
+    await recent.screenshot({ path: resolve(shots, 'note-interrupted-notes.png') });
+  });
+  await check('text typed only in part, and a dictation that broke off, say what is on the clipboard', async () => {
+    await go(recent, '语音');
+    for (const [reason, title, detail] of [['switched', '只输入了一部分', '先删掉已输入的部分'], ['interrupted', '识别中断，没有输入', 'Ctrl+V'], ['moved', '没有输入 · 窗口已切走', 'Ctrl+V']]) {
+      await recent.evaluate((reason) => {
+        window.__demo.state('processing');
+        window.__demo.emit('result', { text: '一段话', seconds: 0.4, envelope: [], destination: 'input', not_typed: reason, copied: true, not_typed_message: '核心的原话' });
+        window.__demo.state('idle');
+      }, reason);
+      const card = recent.locator('.floating', { hasText: title });
+      await card.waitFor({ timeout: 4000 });
+      assert.ok((await card.innerText()).includes(detail), await card.innerText());
+    }
+  });
+  await check('an app that cannot throw a dictation away is never offered 取消本段', async () => {
+    const label = async (profile) => {
+      await recent.evaluate((profile) => window.__demo.bridge(profile), profile);
+      await recent.evaluate(() => window.__demo.state('recording'));
+      const button = recent.locator('footer button.btn-ghost');
+      await button.waitFor({ timeout: 3000 });
+      const text = await button.innerText();
+      await recent.evaluate(() => window.__demo.state('idle'));
+      return text.trim();
+    };
+    assert.equal(await label('shandianshuo'), '取消本段');
+    assert.equal(await label('wechat'), '结束本段');
+    assert.deepEqual(recentErrors, []);
+  });
+  await recent.close();
+
+  const cutCapsule = await browser.newPage({ viewport: { width: 500, height: 580 }, reducedMotion: 'reduce' });
+  await cutCapsule.goto(base + '/overlay.html');
+  await cutCapsule.waitForFunction(() => window.__demo);
+  await check('the capsule tells a note cut short, and text typed in part, from a finished one', async () => {
+    const note = (extra) => cutCapsule.evaluate((extra) => {
+      const d = window.__demo;
+      d.setMode('notes'); d.state('idle'); d.state('recording'); d.state('processing');
+      d.emit('result', { destination: 'notes', text: '说到一半的想法', envelope: [], ...extra }); d.state('idle');
+    }, extra);
+    await note({ interrupted: '连接中断' });
+    const capsule = cutCapsule.locator('.capsule');
+    await cutCapsule.locator('.capsule', { hasText: '只保存了一部分' }).waitFor({ timeout: 3000 });
+    assert.ok(!/已保存于/.test(await capsule.innerText()), await capsule.innerText());
+    await cutCapsule.waitForTimeout(400);
+    await cutCapsule.screenshot({ path: resolve(shots, 'capsule-note-interrupted.png') });
+    for (const colorScheme of ['dark', 'light']) {
+      await cutCapsule.emulateMedia({ colorScheme, reducedMotion: 'reduce' });
+      const ratio = await contrastOf(cutCapsule, capsule.locator('[data-cut-short]'));
+      assert.ok(ratio >= 4.5, `${colorScheme}: 只保存了一部分 is ${ratio.toFixed(2)}:1`);
+    }
+    await note({});
+    await cutCapsule.locator('.capsule', { hasText: '已保存于' }).waitFor({ timeout: 3000 });
+    await cutCapsule.evaluate(() => {
+      const d = window.__demo;
+      d.setMode('input'); d.state('recording'); d.state('processing');
+      d.emit('result', { destination: 'input', text: '一段话', envelope: [], not_typed: 'switched', copied: true }); d.state('idle');
+    });
+    await cutCapsule.locator('.capsule', { hasText: '只输入了一部分' }).waitFor({ timeout: 3000 });
+    assert.ok(/先删掉已输入的部分/.test(await capsule.innerText()), await capsule.innerText());
+  });
+  await cutCapsule.close();
 
   // Present-mode stage (browser preview: the mouse stands in for the pen's cursor stream).
   const stage = await browser.newPage({ viewport: { width: 800, height: 600 } });

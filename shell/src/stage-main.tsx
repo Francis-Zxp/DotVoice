@@ -14,11 +14,11 @@
 import { listen } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
 import { call, inTauri, onCore } from './lib/bridge';
+import { StageInk, type Ink, type Point } from './lib/stageInk';
 import './styles.css';
 
-type Point = { x: number; y: number };
+type Cursor = Point & { screen?: string };
 type Spark = Point & { t: number };
-type Ink = Point & { w: number };
 type Fade = { layer: HTMLCanvasElement; t0: number };
 
 const TRAIL_MS = 190;     // laser trail lifetime
@@ -40,12 +40,9 @@ let dpr = 1;
 let tool = 'mouse';
 let pointer = false;
 let latched = false; // ② laser, independent of the ⑤ tool
-let drawing = false;
 let cursor: Point | null = null;
 const trail: Spark[] = [];
-const strokes: Ink[][] = [];
-let live: Ink[] | null = null;
-let lastInkAt = 0;
+const history = new StageInk();
 const fades: Fade[] = [];
 let laserA = 0;            // 0..1 eased presence of the laser
 let spotA = 0;             // 0..1 eased presence of the spotlight
@@ -80,7 +77,7 @@ function laserOn() { return !!cursor && ((pointer && tool === 'laser') || latche
 function spotOn() { return !!cursor && pointer && tool === 'spotlight'; }
 
 function busy() {
-  return pointer || latched || drawing || strokes.length > 0 || fades.length > 0;
+  return pointer || latched || history.drawing || history.hasInk || laserA > 0 || spotA > 0 || fades.length > 0;
 }
 
 function settle() {
@@ -127,23 +124,11 @@ function strokePath(g: CanvasRenderingContext2D, s: Ink[]) {
 
 function repaintInk() {
   inkCtx.clearRect(0, 0, innerWidth, innerHeight);
-  for (const s of strokes) strokePath(inkCtx, s);
+  for (const s of history.visible()) strokePath(inkCtx, s);
 }
 
-function addInk(p: Point) {
-  if (!live) return;
-  const now = performance.now();
-  const prev = live[live.length - 1];
-  if (!prev) { live.push({ ...p, w: 4.6 }); lastInkAt = now; return; }
-  const d = Math.hypot(p.x - prev.x, p.y - prev.y);
-  if (d < 1.2) return;
-  const speed = d / Math.max(4, now - lastInkAt); // px per ms
-  const goal = Math.max(2.4, Math.min(6.4, 6.4 - speed * 1.7));
-  live.push({ ...p, w: prev.w + (goal - prev.w) * .32 });
-  lastInkAt = now;
-}
-
-function snapshotInk(): HTMLCanvasElement {
+function snapshotInk(): HTMLCanvasElement | null {
+  if (!ink.width || !ink.height) return null;
   const c = document.createElement('canvas');
   c.width = ink.width;
   c.height = ink.height;
@@ -264,7 +249,7 @@ function frame(now: number) {
 
   ctx.clearRect(0, 0, innerWidth, innerHeight);
   if (spotA > 0) drawSpotlight(spotA);
-  if (strokes.length) ctx.drawImage(ink, 0, 0, innerWidth, innerHeight);
+  if (history.hasInk && ink.width && ink.height) ctx.drawImage(ink, 0, 0, innerWidth, innerHeight);
   for (let i = fades.length - 1; i >= 0; i--) {
     const t = (now - fades[i].t0) / FADE_MS;
     if (t >= 1) { fades.splice(i, 1); continue; }
@@ -273,7 +258,7 @@ function frame(now: number) {
     ctx.globalAlpha = 1;
     moving = true;
   }
-  if (live && live.length) strokePath(ctx, live);
+  if (history.drawing) for (const s of history.visibleDraft()) strokePath(ctx, s);
   if (laserA > 0) drawLaser(now, laserA);
   if (moving) schedule();
   else settle();
@@ -283,8 +268,15 @@ function schedule() {
   if (!raf) raf = requestAnimationFrame(frame);
 }
 
-function onCursor(p: Point) {
+function onCursor(p: Cursor) {
   const t = performance.now();
+  if (history.selectScreen(p.screen)) {
+    // These coordinates and cached pixels belong to the previous monitor.
+    cursor = spot = null;
+    trail.length = fades.length = 0;
+    repaintInk();
+    schedule();
+  }
   if (cursor && t - sampledAt < 90) {
     const dt = Math.max(4, t - sampledAt);
     vel.x += ((p.x - cursor.x) / dt - vel.x) * .55;
@@ -295,14 +287,14 @@ function onCursor(p: Point) {
   sampledAt = t;
   cursor = p;
   if (laserOn()) trail.push({ ...p, t: performance.now() });
-  if (drawing) addInk(p);
+  history.add(p, t);
   // Only what follows the pointer needs a frame; an idle stage must reach stage_idle
   // (each idle frame restarts that timer, and the shell streams samples while it shows).
-  if (laserOn() || spotOn() || drawing || laserA > 0 || spotA > 0) schedule();
+  if (laserOn() || spotOn() || history.drawing || laserA > 0 || spotA > 0) schedule();
 }
 
 if (inTauri) {
-  listen<Point>('stage://cursor', ({ payload }) => onCursor(payload));
+  listen<Cursor>('stage://cursor', ({ payload }) => onCursor(payload));
   listen<boolean>('stage://laser-cursor', ({ payload }) => { laserCursor = !!payload; schedule(); });
 }
 else {
@@ -328,48 +320,36 @@ onCore((event, data) => {
     tool = data.tool;
   } else if (event === 'annotate') {
     if (data.action === 'draw') {
-      const down = !!data.down;
-      if (down && !drawing) {
-        live = [];
-        if (cursor) addInk(cursor);
-      } else if (!down && drawing && live) {
-        if (live.length) { strokes.push(live); strokePath(inkCtx, live); }
-        live = null;
+      if (data.down) {
+        history.start(cursor, performance.now());
+      } else {
+        for (const stroke of history.end()) strokePath(inkCtx, stroke);
       }
-      drawing = down;
     } else if (data.action === 'undo') {
-      drawing = false;
-      live = null;
-      if (strokes.length) {
+      if (history.undo()) {
         const before = snapshotInk();
-        strokes.pop();
         repaintInk();
-        // Fade only what was removed: the old layer minus what remains.
-        const g = before.getContext('2d')!;
-        g.globalCompositeOperation = 'destination-out';
-        g.drawImage(ink, 0, 0);
-        fades.push({ layer: before, t0: performance.now() });
+        if (before) {
+          // Fade only what was removed: the old layer minus what remains.
+          const g = before.getContext('2d')!;
+          g.globalCompositeOperation = 'destination-out';
+          g.drawImage(ink, 0, 0);
+          fades.push({ layer: before, t0: performance.now() });
+        }
       }
     } else if (data.action === 'clear') {
-      drawing = false;
-      live = null;
-      if (strokes.length) {
-        fades.push({ layer: snapshotInk(), t0: performance.now() });
-        strokes.length = 0;
+      if (history.clear()) {
+        const layer = snapshotInk();
+        if (layer) fades.push({ layer, t0: performance.now() });
         repaintInk();
       }
     }
-  } else if (event === 'core_exit') {
-    // The shell hid the stage and forgot the pointer; the restarted core starts unlatched.
-    pointer = latched = drawing = false;
-    live = null;
-    trail.length = 0;
-    strokes.length = 0;
-    repaintInk();
-  } else if (event === 'mode' && data.value !== 'present') {
-    pointer = latched = drawing = false;
-    live = null;
-    strokes.length = 0;
+  } else if (event === 'core_exit' || (event === 'mode' && data.value !== 'present')) {
+    pointer = latched = false;
+    laserA = spotA = 0;
+    cursor = spot = null;
+    trail.length = fades.length = 0;
+    history.clear();
     repaintInk();
   } else return;
   last = performance.now();

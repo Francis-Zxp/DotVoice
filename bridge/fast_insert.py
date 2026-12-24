@@ -1,38 +1,10 @@
 """Shared Unicode text input and read-only OpenLess dictionary hotwords."""
 import ctypes as c
 from ctypes import wintypes as w
-import json
-import os
-from pathlib import Path
-import threading
+import inspect
 import time
 
-
-def openless_dir():
-    return Path(os.environ.get('APPDATA', str(Path.home()))) / 'OpenLess'
-
-
-class _Cached:
-    """A JSON file re-read only when its modification time changes."""
-    def __init__(self, path, parse):
-        self.path, self.parse = Path(path), parse
-        self.stamp, self.value = None, parse(None)
-        self.lock = threading.Lock()
-
-    def get(self):
-        with self.lock:
-            try:
-                stamp = self.path.stat().st_mtime_ns
-            except OSError:
-                self.stamp, self.value = None, self.parse(None)
-                return self.value
-            if stamp != self.stamp:
-                try:
-                    data = json.loads(self.path.read_text(encoding='utf-8-sig'))
-                except (OSError, ValueError):
-                    data = None
-                self.stamp, self.value = stamp, self.parse(data)
-            return self.value
+from .openless_store import OpenLessStore, openless_dir  # noqa: F401 (openless_dir: older imports)
 
 
 def _hotwords(data):
@@ -56,13 +28,14 @@ def _hotwords(data):
 
 
 class OpenLessSettings:
-    def __init__(self, folder=None):
-        folder = Path(folder) if folder else openless_dir()
-        self._hotwords = _Cached(folder / 'dictionary.json', _hotwords)
+    """`folder`: OpenLess's data folder; its database (OpenLess 2.0.5+) or its dictionary.json."""
+
+    def __init__(self, folder=None, store=None):
+        self.store = store or OpenLessStore(folder)
 
     def hotwords(self):
         """The dictionary's enabled phrases, most useful first ([] without OpenLess)."""
-        return list(self._hotwords.get())
+        return _hotwords(self.store.dictionary())
 
 # -- typing --------------------------------------------------------------------------
 INPUT_KEYBOARD = 1
@@ -123,20 +96,55 @@ class PartlyTyped(OSError):
     """Some strokes went in before Windows refused the rest (UAC, lock screen…)."""
 
 
-def type_text(text, sender=None, pause=time.sleep):
+class Stopped(OSError):
+    """type_text's `keep` said no. `typed`: strokes that had gone in by then (0: nothing)."""
+
+    def __init__(self, typed=0):
+        super().__init__('输入已停止')
+        self.typed = typed
+
+
+def type_text(text, sender=None, pause=time.sleep, keep=None):
     """Type text into the focused window without touching the clipboard. OSError if
-    nothing went in; PartlyTyped if any strokes went in (do not retype it all)."""
+    nothing went in; PartlyTyped if any strokes went in (do not retype it all). `keep()` is asked
+    before every batch - SendInput names no window, so another one may have come to the front
+    meanwhile: False ends it there (Stopped)."""
     events = key_events(text)
     send = sender or _send_input
-    for start in range(0, len(events), BATCH * 2):
+    start = 0
+    while start < len(events):
+        if keep is not None and not keep():
+            raise Stopped(start)
+        end = min(start + BATCH * 2, len(events))
+        if end < len(events) and 0xD800 <= events[end - 1][1] <= 0xDBFF:
+            end += 2   # never between the two halves of an emoji
         try:
-            send(events[start:start + BATCH * 2])
+            send(events[start:end])
         except OSError as error:
             if start:
                 raise PartlyTyped(str(error)) from error
             raise
-        if start + BATCH * 2 < len(events):
+        start = end
+        if start < len(events):
             pause(.008)
+
+
+def takes_keep(typer):
+    """Whether this typer can be stopped between batches (type_text's `keep`)."""
+    try:
+        return 'keep' in inspect.signature(typer).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def type_while(typer, text, keep):
+    """typer(text), stopped between batches once keep() says no (a typer that cannot: only before it)."""
+    if takes_keep(typer):
+        typer(text, keep=keep)
+    elif keep():
+        typer(text)
+    else:
+        raise Stopped()
 
 
 def _send_input(events):

@@ -11,6 +11,7 @@ import time
 
 ENGINE_KINDS = ('openless', 'volc', 'dashscope', 'hotkey')
 RECOVERED = 'prefs-recovered.json'  # where settings go while prefs.json cannot be read
+RECOVERY_FIELDS = '_changed_fields'
 READ_RETRY = .25                    # another program (antivirus, backup) briefly holding it
 READ_ATTEMPTS = 5                   # about a second before a busy prefs.json is given up on
 VOLC_ENDPOINTS = ('bigmodel_async', 'bigmodel', 'bigmodel_nostream')
@@ -247,7 +248,16 @@ def _merge(target, patch, schema, path=''):
             target[key] = rule(value)
 
 
-def _load(target, saved, schema):
+def _leaves(data, schema=SCHEMA, path=''):
+    for key, value in data.items():
+        rule = schema.get(key)
+        if isinstance(rule, dict):
+            yield from _leaves(value, rule, path + key + '.')
+        elif rule is not None:
+            yield path + key, value
+
+
+def _load(target, saved, schema, fields=None, path=''):
     """Apply a saved file leaf by leaf: a retired or unknown key (preview,
     voice.fast_raw, airmouse.window_ms, notes.pause_ms) or one invalid value is
     skipped on its own and never takes the rest of its section with it."""
@@ -257,12 +267,26 @@ def _load(target, saved, schema):
             continue
         if isinstance(rule, dict):
             if isinstance(value, dict):
-                _load(target[key], value, rule)
+                _load(target[key], value, rule, fields, path + key + '.')
+            continue
+        if fields is not None and path + key not in fields:
             continue
         try:
             target[key] = rule(value)
         except (ValueError, KeyError, TypeError):
             pass
+
+
+def _recovery_fields(saved):
+    if RECOVERY_FIELDS in saved:
+        fields = saved[RECOVERY_FIELDS]
+        return {name for name in fields if isinstance(name, str)} if isinstance(fields, list) else set()
+    # Older busy sessions started with the wizard already done, even without a readable file.
+    baseline = copy.deepcopy(DEFAULTS)
+    baseline['setup']['done'] = True
+    defaults = dict(_leaves(baseline))
+    _load(baseline, saved, SCHEMA)
+    return {name for name, value in _leaves(baseline) if value != defaults[name]}
 
 
 def _recovered(path):
@@ -301,6 +325,8 @@ class Preferences:
         self.lock = threading.RLock()
         self.data = copy.deepcopy(DEFAULTS)
         self.warning = ''
+        self._changed = None
+        self._pending_recovery_read = False
         found = self.path.exists()
         if existing is None:
             existing = found
@@ -315,9 +341,15 @@ class Preferences:
             else:
                 # prefs.json is kept as it is. Changes go to prefs-recovered.json, which is read
                 # back while prefs.json stays unreadable - and the user is told every time.
-                kept = _read(recovered)[0] if recovered.exists() else None
+                kept, recovery_problem = _read(recovered) if recovered.exists() else (None, None)
                 if kept is not None:
                     _load(self.data, kept, SCHEMA)
+                if problem == 'busy':
+                    self._pending_recovery_read = recovery_problem == 'busy'
+                    self._changed = _recovery_fields(kept) if kept is not None else set()
+                else:
+                    # A corrupt original has always been restored from the entire saved copy.
+                    self._changed = {name for name, value in _leaves(self.data)}
                 self.path = recovered
                 cause = ('被其它程序占用，暂时无法读取' if problem == 'busy' else '已损坏，无法读取')
                 using = ('正在使用之前另存的设置（prefs-recovered.json）' if kept is not None
@@ -331,6 +363,24 @@ class Preferences:
                 except (ValueError, KeyError, TypeError):
                     pass
 
+    def _read_pending_recovery(self):
+        if not self._pending_recovery_read:
+            return
+        saved, problem = _read(self.path, 1)
+        if problem == 'busy':
+            try:
+                self.path.stat()
+            except FileNotFoundError:
+                pass
+            else:
+                raise PermissionError('恢复副本暂时无法读取，设置尚未保存，请稍后重试')
+        if saved is not None:
+            # Local deferred edits are newer; restore every other leaf for the busy session.
+            untouched = {name for name, value in _leaves(self.data)} - self._changed
+            _load(self.data, saved, SCHEMA, untouched)
+            self._changed.update(_recovery_fields(saved))
+        self._pending_recovery_read = False
+
     def _carry_recovered(self, recovered):
         """prefs.json is readable again. Settings saved to the recovered copy since (prefs.json
         was busy at the last start) are kept, and the copy is retired either way: a stale one
@@ -340,15 +390,22 @@ class Preferences:
         except OSError:
             return  # no recovered copy: the usual case
         if newer:
-            kept = _read(recovered, 1)[0]
+            kept, problem = _read(recovered, 1)
+            if problem == 'busy':
+                return  # the newer changes can still be read at the next start
             if kept is not None:
-                _load(self.data, kept, SCHEMA)
+                _load(self.data, kept, SCHEMA, _recovery_fields(kept))
                 try:
                     self._write(self.data)
                 except OSError:
                     return  # prefs.json still not writable: the copy stays for the next start
         try:
-            recovered.replace(recovered.with_name(recovered.name + '.bak'))
+            backup = recovered.with_name(recovered.name + '.bak')
+            number = 1
+            while backup.exists():
+                backup = recovered.with_name(f'{recovered.name}.{number}.bak')
+                number += 1
+            recovered.rename(backup)
         except OSError:
             pass
 
@@ -372,18 +429,27 @@ class Preferences:
     def update(self, patch, persist=True):
         """persist=False changes memory only; the caller saves after giving feedback."""
         with self.lock:
+            if persist:
+                self._read_pending_recovery()
             candidate = copy.deepcopy(self.data)
             _merge(candidate, patch, SCHEMA)
+            changed = self._changed
+            if changed is not None:
+                changed = changed.union(name for name, value in _leaves(patch))
             if persist:
-                self._write(candidate)
+                self._write(candidate, changed)
             self.data = candidate
+            self._changed = changed
             return copy.deepcopy(self.data)
 
     def save(self):
         with self.lock:
-            self._write(self.data)
+            self._read_pending_recovery()
+            self._write(self.data, self._changed)
 
-    def _write(self, data):
+    def _write(self, data, changed=None):
+        if changed is not None:
+            data = {**data, RECOVERY_FIELDS: sorted(changed)}
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temp = self.path.with_suffix('.tmp')
         temp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')

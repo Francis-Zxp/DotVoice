@@ -143,6 +143,7 @@ class StreamSession:
         self.stats = {'connected': None, 'first_partial': None, 'finish_sent': None, 'final': None}
         self.started_at = None
         self.retries = 0
+        self.code = ''                     # the service's own error code, when it named one
         self.replay = None                 # audio sent on this connection before the server accepted it
         self.opened = None
         self.final_deadline = None
@@ -265,7 +266,8 @@ class StreamSession:
         except websocket.WebSocketBadStatusException as exc:
             headers = exc.resp_headers or {}
             self.logid = self.logid or str(headers.get('x-tt-logid', '') or '')
-            self.error(self.handshake_error(exc.status_code, body_text(exc.resp_body), headers))
+            # The whole (bounded) body: a JSON error cut at 200 characters no longer parses.
+            self.error(self.handshake_error(exc.status_code, body_text(exc.resp_body, 4096), headers))
         except (websocket.WebSocketTimeoutException, socket.timeout, TimeoutError):
             self.error(f'连接{self.name}超时，请检查网络后重试')
         except (websocket.WebSocketAddressException, socket.gaierror):
@@ -277,7 +279,7 @@ class StreamSession:
         except ConnectionRefusedError:
             self.error(f'无法连接{self.name}（连接被拒绝），请检查网络')
         except (websocket.WebSocketConnectionClosedException, ConnectionError):
-            self.error(f'与{self.name}的连接中断，本段未完成')
+            self.error(self._last_words() or f'与{self.name}的连接中断，本段未完成')
         except OSError:
             self.error(f'无法连接{self.name}，请检查网络')
         except websocket.WebSocketException:
@@ -287,6 +289,19 @@ class StreamSession:
         finally:
             self._close()
             self.ended.set()
+
+    def _last_words(self):
+        """The server's own reason when the connection broke under a send: an error it sent just
+        before closing (a task-failed, a close frame with its code) may still wait unread."""
+        ws = self.ws
+        try:
+            while ws is not None and self._readable(ws, 0):
+                self._receive(ws)
+        except EngineError as exc:
+            return str(exc)
+        except Exception:
+            pass
+        return None
 
     def _session(self):
         ws = self._connect()
@@ -453,9 +468,10 @@ class StreamSession:
             pass
 
 
-def probe(client, timeout=12):
+def probe(client, timeout=12, codes=None):
     """User-triggered connection test (e.g. a settings "测试" button): one short session with
-    0.5 s of silence. Returns (ok, Chinese message). Never called automatically."""
+    0.5 s of silence. Returns (ok, Chinese message). Never called automatically. `codes`: a list
+    that gets the service's own error code, when it named one."""
     try:
         client.check()
     except ValueError as exc:
@@ -474,6 +490,8 @@ def probe(client, timeout=12):
         if event.get('type') == 'final':
             return True, f'{client.name}连接正常'
         if event.get('kind') == 'error':
+            if codes is not None and session.code:
+                codes.append(session.code)
             return False, event['message']
     session.cancel()
     return False, f'{client.name}在 {timeout} 秒内没有响应'

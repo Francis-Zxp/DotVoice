@@ -14,7 +14,7 @@ import statistics
 import threading
 import time
 import uuid
-from .audio import CHUNK_SECONDS, RATE, SETTLE, AudioCapture
+from .audio import CHUNK_SECONDS, RATE, SETTLE, AudioCapture, NotPluggedIn
 from .backend import BackendBusy, OpenLessBackend
 from .devices import get_profile
 from .engines.hotkey import ExternalAppOnly
@@ -173,7 +173,8 @@ def decode_report(event):
 # The sender of a hardware key: its model, its receiver (a target from bridge.instances, None
 # when unknown), for the PV60 the session's connection epoch, and whether a recording (or a
 # reconnect) was under way when the key was handed over (`busy`). A UI command has none.
-Pen = namedtuple('Pen', 'model receiver epoch busy', defaults=(False,))
+WAITING_FOR_PEN = '还没有插入翻页笔的接收器，插上后会自动接通'
+Pen = namedtuple('Pen', 'model receiver epoch busy front', defaults=(False, ()))
 # A Baseus key whose receiver the core could not tell (its path not mapped yet): with several
 # receivers it may be any of the pens, so it never matches a recording and starts none.
 UNKNOWN_RECEIVER = {'id': None, 'parent': None, 'unknown': True}
@@ -271,6 +272,7 @@ class Controller:
         self.session_receiver = None
         self.route_of = None       # event -> target, set by the core
         self.default_route = None  # device -> target to open when arming
+        self.follow = None         # receiver id -> the id that pen goes by now, set by the core
         # Which pens are plugged in (receivers(), from the core): until it says, the Baseus
         # microphone opens as before and the PV60 stands by only when it is the preferred device.
         self.receivers_known = False
@@ -330,6 +332,7 @@ class Controller:
         self.generation = 0
         self.want_armed = False
         self.phase = "disconnected"
+        self.waiting = None        # what the last state waits for ('pen': on, no receiver plugged in)
         self.stop_at = None
         self.processing_at = None
         self.recording_at = None
@@ -412,7 +415,10 @@ class Controller:
     # -- latching presses that started nothing ---------------------------------------------
     def _latch_key(self, receiver):
         target = receiver if receiver is not None else self.capture_target
-        return target.get('id') if isinstance(target, dict) else None
+        return self._goes_by(target.get('id') if isinstance(target, dict) else None)
+
+    def _goes_by(self, rid):
+        return rid if self.follow is None else self.follow(rid)
 
     def latch_unused(self, receiver, reason='refused'):
         """A latching press switched this pen's microphone on but started no session."""
@@ -427,8 +433,11 @@ class Controller:
         on), 'refused' (its press was refused: this one only switched the latch off) or 'ended'
         (a session it started ended without its 75: the latch was still on), or None while the
         wizard tests the keys. Always forgets the pen's remembered press."""
+        key, reason = self._latch_key(receiver), None
         with self.quiet_lock:
-            reason = self.quiet_latch.pop(self._latch_key(receiver), None)
+            # (Remembered under the id the pen had at that press: its receiver may be told since.)
+            for rid in [rid for rid in self.quiet_latch if self._goes_by(rid) == key]:
+                reason = self.quiet_latch.pop(rid)
         if self._metering():
             return None
         return reason or 'lost'
@@ -525,12 +534,15 @@ class Controller:
         except queue.Full:
             pass
 
-    def _state(self, phase, message=""):
+    def _state(self, phase, message="", waiting=None):
         self.phase = phase
         self.message = message
+        self.waiting = waiting
         busy = phase in ("starting", "recording", "processing")
         value = {"phase": phase, "message": message,
                  "destination": self.session_destination if busy else self.destination}
+        if waiting:
+            value["waiting"] = waiting  # 'pen': on, with no receiver plugged in yet (no error, and no pause)
         if busy and self.dsp.engaged:
             value["whisper"] = True  # this session lifts soft / whispered speech
             self.whisper_announced = True
@@ -556,6 +568,9 @@ class Controller:
             self.want_armed = True
         if action in ('cancel', 'disarm'):
             self.abort.set()
+            revoke = getattr(self.backend, 'revoke', None)
+            if revoke is not None:
+                revoke()   # a built-in engine types nothing of this recording from now on
             # Under the lock a PV60 press reserves with: one reserving right now is either refused
             # (it sees abort) or done, and its recording is cut here (owner_lock, then audio_lock).
             with self.owner_lock:
@@ -573,7 +588,8 @@ class Controller:
         # up, never started as the next recording once the controller is idle again (_reserve).
         if busy is None:
             busy = self._busy_now()
-        data = (self._pen(model, receiver, epoch)._replace(busy=busy)
+        front = self._front() if model is not None and action in ('stop', 'stop_note', 'toggle') else ()
+        data = (self._pen(model, receiver, epoch)._replace(busy=busy, front=front)
                 if model is not None else receiver if receiver is not None else completion)
         try:
             self.commands.put_nowait((action, data))
@@ -581,6 +597,12 @@ class Controller:
             self.overflow.set()
             if completion is not None:
                 completion.set_exception(RuntimeError('控制队列已满，请稍后重试'))
+
+    def _front(self):
+        """Any thread, at a key that may end a recording: the window its text belongs to, (window,), for
+        _request_stop. () with an engine that does not ask."""
+        front = getattr(self.backend, 'front', None)
+        return (front(),) if front is not None else ()
 
     def _busy_now(self):
         """Any thread: why a press made now could not start (a recording is reserved, under way or
@@ -761,6 +783,10 @@ class Controller:
         if self.receivers_known:
             return self.pv60_receiver is not None
         return self.device == 'pv60'
+
+    def _no_pen(self):
+        """The core has said which receivers are plugged in, and there is none of either model."""
+        return self.receivers_known and self.pv60_receiver is None and not self.baseus_present
 
     def _sync_pv60(self):
         """Controller thread, every pass: one PV60 session while the voice is on (want_armed) and its
@@ -1021,6 +1047,7 @@ class Controller:
         ('reject', reason) or ('ignore', None); the controller thread does the rest."""
         lost = None  # a refusal the command queue had no room for
         cut = None
+        front = self._front() if down else ()
         with self.owner_lock:
             verdict, value = self._arbitrate(epoch, down)
             if verdict == 'start':
@@ -1038,6 +1065,7 @@ class Controller:
             else:
                 if verdict == 'stop':
                     self.owner['stop'] = at  # even before the engine has confirmed the start
+                    self.owner['front'] = front
                 elif verdict == 'finish':
                     self.owner['finish'] = at
                     with self.audio_lock:
@@ -1131,7 +1159,7 @@ class Controller:
         """`pen`: a hardware key's sender (None: the UI) - it may only end its own recording."""
         if self.phase == "recording":
             if self._from_owner(pen):
-                self._request_stop()
+                self._request_stop(pen.front if pen is not None else ())
             elif pen is not None:
                 with self.owner_lock:
                     reason = self._why_refused() or 'other_pen'
@@ -1150,15 +1178,21 @@ class Controller:
             return owner.get('tail_point', owner['stop'] + self._tail())
         return self.stop_at
 
-    def _request_stop(self):
+    def _request_stop(self, front=(), button=False):
         """End the recording after its pen's tail (TAILS): the last syllable is still on its way.
         A PV60 stop counts from its press, even when the engine was still starting then. The
         capture thread cuts once it passes the cut point (_audio); a capture that stalls is cut
-        CUT_STALL later (_run). The state says the tail runs."""
+        CUT_STALL later (_run). The state says the tail runs. `front`: the window in front at the
+        press (_front); `button`: ended with 说完了 in DotVoice's own window."""
         if self.stop_at is None:
             owner = self.owner
             if owner is not None and owner['stop'] is None:
                 owner['stop'] = time.monotonic()  # no PV60 microphone resend after a stop
+            stopping = getattr(self.backend, 'stopping', None)
+            if stopping is not None:
+                # A built-in engine types into the window in front at the press, whatever is there later.
+                front = front or (owner or {}).get('front') or ()
+                stopping(*front, **({'button': True} if button else {}))
             pressed = owner['stop'] if owner is not None else time.monotonic()
             self.stop_at = pressed + self._tail()  # the cut point (capture time)
             if self.phase == 'recording' and owner is not None and not owner.get('cut'):
@@ -1400,16 +1434,23 @@ class Controller:
 
     def _capture_failed(self, message, source, generation):
         """Controller thread: a session capture failed. The PV60's only drops the PV60; the Baseus
-        microphone's does the same while a PV60 stands by, else it is an error as before."""
+        microphone's does the same while a PV60 stands by, else it is an error as before - except
+        after the stop key: what was said is in (or on its way to) the engine, and its result is
+        still waited for (as _drop_pv60_owner does)."""
         if source == 'pv60':
             if generation == self.capture_gens.get('pv60') and self.pv60_capture is not None:
                 self._pv60_drop(message)
             return
         if not self.capture or (source is not None and generation != self.capture_gens.get('baseus')):
             return
-        if not self._pv60_here():
-            raise RuntimeError(message)
-        if self.phase in ('starting', 'recording') and self._owner_model() == 'baseus':
+        owner = self.owner
+        tail = (self.phase == 'recording' and owner is not None and owner['model'] == 'baseus'
+                and owner['stop'] is not None)
+        if not self._pv60_here() and not tail and self.phase != 'processing':
+            raise (NotPluggedIn if self.receivers_known and not self.baseus_present else RuntimeError)(message)
+        if tail:
+            self._cut('dropped')  # (already cut: its marker is on its way)
+        elif self.phase in ('starting', 'recording') and self._owner_model() == 'baseus':
             self._session_failed(message)
         self._release_baseus()
         self.baseus_retry_at = time.monotonic() + STANDBY_RETRY
@@ -1636,11 +1677,16 @@ class Controller:
         if close_error:
             raise close_error
 
-    def _fail(self, message):
+    def _fail(self, message, unplugged=False):
         """The engine (or the Baseus microphone with no PV60 beside it) failed: release it and
         re-arm after 5 s. The PV60 keeps standing by while the voice is on - its presses are still
         seen and told why nothing records ('reconnecting'); only a pause, quitting or an unplug
-        release it."""
+        release it. `unplugged`: there only is no pen. That is waited for, and no error - unless a
+        recording was lost with it."""
+        waiting = unplugged and self.phase not in ('starting', 'recording', 'processing')
+        # The same failure again (the five-second re-arm while OpenLess is away): nothing new to say.
+        # Each repeat used to pop the capsule's red error card again, 2.8 s of every 5.
+        repeat = self.phase == 'error' and self.message == message
         with self.owner_lock:
             if self.phase in ARMED:
                 self.phase = 'error'  # no PV60 press reserves a recording while this one is torn down
@@ -1671,8 +1717,12 @@ class Controller:
         self.last_retry = time.monotonic()
         self.last_error = message
         paused = bool(pauses) and not self.want_armed and close_error is None
-        self._state('disconnected' if paused else 'error',
-                    '已暂停，麦克风已释放' if paused else message)
+        if waiting and self.want_armed and not self.closing.is_set():
+            self._state('disconnected', WAITING_FOR_PEN, waiting='pen')
+        elif paused:
+            self._state('disconnected', '已暂停，麦克风已释放')
+        elif not repeat:
+            self._state('error', message)
         for completion in pauses:
             if completion is not None:
                 if paused:
@@ -1688,6 +1738,13 @@ class Controller:
             self.capture.close()
             self.capture = None
         self.abort.clear()
+        if self._no_pen():
+            # Nothing to record with yet: the engine's settings are checked (no network, no app) and
+            # the voice waits for a pen. 0.14.12 connected the engine every five seconds instead -
+            # OpenLess paired and dropped DotVoice all day long and its log grew by megabytes.
+            check = getattr(self.backend, 'preflight', None) or self.backend.connect
+            check()
+            raise NotPluggedIn(WAITING_FOR_PEN)
         self.backend.connect()
         if self.abort.is_set() or self.closing.is_set():
             raise RuntimeError('启用已取消')
@@ -1750,6 +1807,12 @@ class Controller:
     def _route(self, target):
         """Move the open Baseus microphone to the receiver whose key was pressed. Only one Baseus
         microphone is open at a time; the pre-roll belonged to the old one."""
+        adopt = getattr(self.capture, 'adopt', None)
+        if adopt is not None and self._baseus_open() and adopt(target):
+            # Opened by name before this receiver could be told, and its own: closing it only to
+            # open it again would cost the first words of this very press.
+            self.capture_target = target
+            return
         if self.capture is not None:
             self.capture.close()
             self.capture = None
@@ -1760,9 +1823,14 @@ class Controller:
         self.capture = self._open_capture(target, ROUTE_SETTLE)
         self.capture.start()
 
+    def _baseus_open(self):
+        """The Baseus microphone is open and heard. One whose close timed out is still owned (and
+        closed again later), but its buffers are dropped: a recording from it would be silent."""
+        return self.capture is not None and self.capture_gens.get('baseus') is not None
+
     def _default_source(self):
         """The UI's start: the Baseus microphone when open, else a PV60 standing by."""
-        if self.capture is not None:
+        if self._baseus_open() or (self.capture is not None and not self.pv60_ready):
             return 'baseus'
         return 'pv60' if self.pv60_ready else None
 
@@ -1858,7 +1926,7 @@ class Controller:
                 owner['latch'] = 'quick' if source == 'quick' else 'voice'  # until its own 75 / 7b
         if model == 'baseus':
             try:
-                if self.capture is None:
+                if not self._baseus_open():
                     # Plugged in after the voice was enabled (or dropped beside the PV60): open it now.
                     self._route(receiver if receiver is not None else self._baseus_target())
                 elif receiver is not None and not self._owns(receiver):
@@ -1897,6 +1965,8 @@ class Controller:
                     else "正在等待 OpenLess 确认，开头音频会暂存于内存")
         # An external app types by itself: a test with it types into the wizard's own box.
         self.backend.insert_text = self.session_destination == 'input' and (external or not self.session_test)
+        # A built-in engine whose recognition breaks off keeps the text heard so far (a test only fails).
+        self.backend.keep_heard = not self.session_test
         self.speech_meter = SpeechMeter()
         if claim is None:
             with self.audio_lock:
@@ -2040,10 +2110,8 @@ class Controller:
         self.backend.cancel()
         self._finish_metrics('empty')
         self._clear_audio('silent')
-        label = self._label()
-        # OpenLess's polisher never sees it; a cloud engine already heard the (silent) audio.
-        message = ('没有听到说话，本段已取消，没有发给 OpenLess' if label == 'OpenLess'
-                   else '没有听到说话，本段已取消，不会输入文字')
+        # The engine already heard the (silent) audio; nothing comes of it.
+        message = '没有听到说话，本段已取消，不会输入文字'
         value = {'destination': self.session_destination, 'message': message}
         if self.session_test:
             value['test'] = True
@@ -2072,6 +2140,10 @@ class Controller:
             if self.session_test:
                 value['test'] = True
             self.notify('failed', value)
+        else:
+            # Quiet like a local cancel, but said: an idle state's message shows nowhere, so until
+            # 0.14.12 a recording OpenLess cancelled (its Esc works in any window) just vanished.
+            self.notify('notice', message)
         self._state('idle', message)
 
     def _finish_metrics(self, outcome, text=None):
@@ -2179,7 +2251,14 @@ class Controller:
                         # A receiver came or went while idle: keep the open microphone on a present one.
                         if (self.phase == "idle" and self.capture is not None and data is not None
                                 and not self._owns(data)):
-                            self._route(data)
+                            try:
+                                self._route(data)
+                            except Exception as exc:
+                                if not self._pv60_here():
+                                    raise  # as before: an error, and the voice re-arms
+                                self._release_baseus()  # beside the PV60 only this microphone is missing
+                                self.baseus_retry_at = time.monotonic() + STANDBY_RETRY
+                                self.notify('notice', str(exc))
                     elif action == "toggle":
                         self._toggle(data if isinstance(data, Pen) else None)
                     elif action == "pv60_button":
@@ -2190,7 +2269,8 @@ class Controller:
                             owner['latch'] = None  # its own 75 / 77 / 7b: the pen switched its microphone off
                         if (self.phase == "recording" and self._from_owner(data)
                                 and (action == "stop" or self.session_source == 'quick')):
-                            self._request_stop()
+                            pen = isinstance(data, Pen)  # (else the page's own button)
+                            self._request_stop(data.front if pen else (), button=not pen)
                     elif action == "latch_off":
                         self._latch_off(data, '⑥')
                     elif action == "quick_off":
@@ -2198,9 +2278,14 @@ class Controller:
                         self._latch_off(data, '⑦')
                     elif action == "cancel":
                         # This recording only: the PV60 carries on standing by.
+                        keeps = self._external() and not getattr(self.backend, 'discards', True)
+                        sent = self._external() and getattr(self.backend, 'stop_sent', False) is True
+                        label = self._label()
                         self._disconnect(reason='cancel', keep_pv60=True)
                         self.last_retry = 0
-                        self._state("disconnected", "本段已取消")
+                        self._state("disconnected", f"已结束本段；{label}已收到结束指令，可能仍会输入文字" if sent
+                                    else f"已结束本段；{label}没有取消功能，可能仍会输入文字" if keeps
+                                    else "本段已取消")
                     elif action == "pcm":
                         generation, pcm, at = data
                         cut = self.cut_at if self.cut_at is not None else self._tail_point()
@@ -2253,7 +2338,10 @@ class Controller:
                     if self.processing_at and now - self.processing_at > 120:
                         raise RuntimeError("识别超过两分钟未完成，已请求取消；不会重放音频")
                     if self.want_armed and self.phase in ('disconnected', 'error') and now - self.last_retry >= 5:
-                        self._arm()
+                        if self.waiting == 'pen' and self._no_pen():
+                            self.last_retry = now  # still no pen: nothing to try, nothing to say again
+                        else:
+                            self._arm()
                     elif (not self.want_armed and self.phase == 'error'
                             and (self.capture or self.hardware or self.pv60_capture)
                             and now - self.last_retry >= 5):
@@ -2267,7 +2355,7 @@ class Controller:
                             self._backend_event(event)
                 except Exception as exc:
                     try:
-                        self._fail(str(exc))
+                        self._fail(str(exc), unplugged=isinstance(exc, NotPluggedIn))
                     except Exception:
                         # Even recovery failed (a broken listener): keep the loop - and the
                         # pen - alive and let the 5 s re-arm try again.
@@ -2329,8 +2417,11 @@ class Controller:
             with self.audio_lock:
                 envelope = list(self.voice_levels)
             session = self.session_id
-            self._finish_metrics('completed', event.get('text', ''))
-            self._clear_audio('completed')
+            # A built-in engine's recognition that broke off: why. The text is what was heard by then.
+            interrupted = event.get('interrupted')
+            interrupted = interrupted if isinstance(interrupted, str) and interrupted else None
+            self._finish_metrics('interrupted' if interrupted else 'completed', event.get('text', ''))
+            self._clear_audio('interrupted' if interrupted else 'completed')
             # Volume history is memory-only, not PCM or word timing. It survives
             # a hidden UI and trailing pauses; usage records never store it.
             value = {"text": event.get("text", ""), "seconds": elapsed,
@@ -2344,11 +2435,14 @@ class Controller:
                 value.update(external=True, app=app)
             if self.session_test:
                 value["test"] = True
+            if interrupted:
+                value["interrupted"] = interrupted
             not_typed = event.get("not_typed") if self.session_destination == 'input' else None
             if not_typed:
                 value["not_typed"] = not_typed  # the core keeps the text (clipboard) and says so
-            self.notify("result", value)
-            self._state("idle", "笔记已保存；按笔继续记录下一段" if self.session_destination == 'notes'
+            self.notify("result", value)  # (a note is saved by the core, which says whether that worked)
+            self._state("idle", "识别中断，只留下了已识别的部分" if interrupted
+                        else "本段已结束；按笔继续记录下一段" if self.session_destination == 'notes'
                         else handed_to(app) if app
                         else "试说完成；文字没有输入到光标处" if self.session_test
                         else NOT_TYPED_MESSAGE if not_typed == 'elevated'

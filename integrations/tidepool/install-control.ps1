@@ -174,6 +174,16 @@ function Test-ControlReady {
     return $false
 }
 
+function Get-ReceiverVersion([string] $Path) {
+    # The receiver's own VERSION = "x.y.z" line; nothing when it has none.
+    $found = [regex]::Match((Get-Content -LiteralPath $Path -Raw -Encoding UTF8), '(?m)^VERSION\s*=\s*["'']([0-9]+(?:\.[0-9]+){1,3})["'']')
+    if ($found.Success) { return [version]$found.Groups[1].Value }
+    return $null
+}
+
+# A receiver updated with its own firmware has the control interface already: never replaced by an older one.
+function Test-Downgrade($Installed, $Candidate) { return [bool]($Installed -and $Candidate -and $Installed -gt $Candidate) }
+
 foreach ($path in @($root, $receiverDir, $receiverPath, $guardPath, $launcherPath)) { Assert-LocalPath $path | Out-Null }
 foreach ($path in @($receiverPath, $guardPath, $launcherPath, (Join-Path $root 'config.json'))) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Installed Tidepool file not found: $path" }
@@ -197,14 +207,21 @@ if ($task) {
 }
 $processes = @(Get-ReceiverProcesses)
 $ready = @($managedFiles | Where-Object { -not (Test-Path -LiteralPath (Join-Path $payload $_) -PathType Leaf) }).Count -eq 0
+$installedVersion = Get-ReceiverVersion $receiverPath
+$candidateVersion = $null
+if (Test-Path -LiteralPath (Join-Path $payload 'tidepool_receiver.py') -PathType Leaf) { $candidateVersion = Get-ReceiverVersion (Join-Path $payload 'tidepool_receiver.py') }
 if ($PSCmdlet.ParameterSetName -eq 'Check') {
     [pscustomobject]@{ mode = 'read-only'; installation = $root; payload_ready = $ready;
+        installed_version = "$installedVersion"; candidate_version = "$candidateVersion"; would_downgrade = (Test-Downgrade $installedVersion $candidateVersion);
         task_present = [bool]$task; task_enabled = $taskEnabled;
         processes = @($processes | ForEach-Object { @{ pid = $_.Process.ProcessId; role = $_.Role; executable = $_.Process.ExecutablePath } });
         would_replace = $managedFiles; config_changed = $false; control_health_checked = $false } | ConvertTo-Json -Depth 4
     return
 }
 if ($Apply -and -not $ready) { throw 'Candidate receiver files are missing. No installed file was changed.' }
+if ($Apply -and (Test-Downgrade $installedVersion $candidateVersion)) {
+    throw "The installed receiver ($installedVersion) is newer than the one in this package ($candidateVersion). Nothing was changed; update it with Tidepool's own package."
+}
 if ($Rollback) { $rollbackManifest = Read-Backup $Rollback }
 if ($Apply) {
     & $pythonPath -B -c "import ast, pathlib, sys; [ast.parse(pathlib.Path(p).read_text(encoding='utf-8-sig'), filename=p) for p in sys.argv[1:]]" @($managedFiles | ForEach-Object { Join-Path $payload $_ })

@@ -1,5 +1,5 @@
 import { AnimatePresence, motion, useIsPresent } from 'motion/react';
-import { Check, Copy, Inbox, NotebookPen, Pencil, Plus, Search, SearchX, Sparkles, Trash2, X } from 'lucide-react';
+import { Check, Copy, Inbox, NotebookPen, Pencil, Plus, Search, SearchX, Sparkles, Trash2, Unplug, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Empty, LiquidSurface, PageHeader, spring } from '../components/ui';
 import { LENS } from '../lib/liquidGlass';
@@ -13,8 +13,10 @@ const INBOX = '__inbox__';
 /* Unsaved 整理稿 per note: they survive switching notes or pages (cleared on save, 取消 and delete). */
 const drafts = new Map<string, string>();
 
-export function NotesPage() {
+/** `open`: the note clicked elsewhere (最近笔记); taken once, when the page comes up. */
+export function NotesPage({ open, onOpened }: { open?: string | null; onOpened?: () => void }) {
   const notes = useStore((s) => s.notes);
+  const loaded = useStore((s) => s.notesLoaded);
   const tags = useStore((s) => s.tags);
   const warning = useStore((s) => s.notesWarning);
   const refresh = useStore((s) => s.refreshNotes);
@@ -26,8 +28,10 @@ export function NotesPage() {
   const switchKey = useStore((s) => (s.bindings ? s.bindings.devices?.[model]?.toggle_mode?.label ?? '' : model === 'pv60' ? '' : '长按 ⑦'));
   const [filter, setFilter] = useState<string>('');
   const [query, setQuery] = useState('');
-  // Back on the page, a note with an unsaved draft opens first.
-  const [selectedId, setSelectedId] = useState<string | null>(() => drafts.keys().next().value ?? null);
+  // Back on the page, a note with an unsaved draft opens first - unless one was clicked.
+  const [selectedId, setSelectedId] = useState<string | null>(() => open ?? drafts.keys().next().value ?? null);
+  const opened = useRef(onOpened);
+  useEffect(() => { opened.current?.(); }, []);
   const [editingId, setEditingId] = useState<string | null>(null);
   const search = useRef<HTMLInputElement>(null);
 
@@ -119,7 +123,7 @@ export function NotesPage() {
       <div className="grid min-h-0 flex-1 gap-4" style={{ gridTemplateColumns: 'minmax(250px, 330px) minmax(0, 1fr)' }}>
         <section className="glass flex min-h-0 flex-col overflow-hidden" aria-label="笔记列表">
           <div className="scroll scroll-even relative z-[1] min-h-0 flex-1 px-1 pb-2">
-            {groups.length === 0 && (
+            {groups.length === 0 && (loaded || query || filter) && (
               <Empty icon={query || filter ? <SearchX size={20} /> : <NotebookPen size={20} />} title={query || filter ? '没有匹配的笔记' : '还没有笔记'}>
                 {query || filter ? '换个关键词，或回到“全部”。' : `切到“笔记”模式，按 ${key} 说话，说完再按一次就会保存在这里。`}
               </Empty>
@@ -141,6 +145,7 @@ export function NotesPage() {
                           <span className="flex items-center gap-2 text-[11.5px]">
                             <span className="num font-semibold" style={{ color: 'var(--text-2)' }}>{clock(note.created)}</span>
                             {note.duration != null && <span className="faint">{duration(note.duration)}</span>}
+                            {note.interrupted && <span title="识别中断，只保存了已识别的部分" style={{ color: 'var(--warn-text)' }}><Unplug size={12} aria-label="识别中断" /></span>}
                             <span className="ml-auto flex gap-1">{note.tags.slice(0, 2).map((t) => <span key={t} className="faint">#{t}</span>)}</span>
                           </span>
                           <span className="mt-0.5 line-clamp-1 block font-semibold">{note.title}</span>
@@ -284,6 +289,7 @@ function NoteDetail({ note, allTags, onDelete, onEdit, onEditing }: {
           <span className="num font-semibold" style={{ color: 'var(--text-2)' }}>{fullDate(note.created)}</span>
           {note.duration != null && <span className="faint">录音 {duration(note.duration)}</span>}
           {note.updated && <span className="faint">· 已于 {shortClock(note.updated)} 修改</span>}
+          {note.interrupted && <span className="chip" data-note-interrupted><Unplug size={12} />识别中断 · 只有已识别的部分</span>}
         </div>
         <h2 className="title-lg mt-2" style={{ fontSize: 24 }}>{note.title}</h2>
         <div className="mt-3"><TagEditor note={note} allTags={allTags} /></div>

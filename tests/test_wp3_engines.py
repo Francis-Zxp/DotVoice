@@ -691,7 +691,7 @@ class TidepoolRefusalTests(unittest.TestCase):
 # -- PowerShell by full path (WP4's request) ------------------------------------------------
 class PowerShellPathTests(unittest.TestCase):
     def test_the_udp_probe_never_runs_a_bare_powershell(self):
-        with patch('bridge.tidepool.subprocess.run') as run:
+        with patch('bridge.tidepool.subprocess.run') as run, patch('bridge.tidepool.udp_port_taken', return_value=True):
             run.return_value = MagicMock(stdout='[]')
             self.assertEqual(probe_udp_owner(17876), [])
         program = run.call_args.args[0][0]
@@ -723,7 +723,8 @@ class PowerShellPathTests(unittest.TestCase):
 
         def unreachable(method, route, payload=None):
             raise RuntimeError('offline') from ConnectionRefusedError()
-        with patch.object(tidepool, 'powershell_exe', side_effect=OSError('no system folder')):
+        with patch.object(tidepool, 'powershell_exe', side_effect=OSError('no system folder')), \
+                patch.object(tidepool, 'udp_port_taken', return_value=True):   # as with a receiver on this PC
             snapshot = TidepoolAdapter(root, request=unreachable).snapshot()
         self.assertEqual(snapshot['message'], '无法核实接收器进程；设备状态保持未知')
 

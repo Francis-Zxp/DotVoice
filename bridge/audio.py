@@ -5,6 +5,9 @@ import threading
 import time
 
 RATE = 16000
+WAVERR_STILLPLAYING = 33  # waveInClose: the driver still holds buffers
+CLOSE_TRIES, CLOSE_PAUSE = 10, 0.2  # within close()'s 3 s; then the handle is given up
+_kept = []             # buffers a driver never gave back: it may still write into them
 CHUNK_BYTES = 1600  # 50 ms, S16LE mono
 CHUNK_SECONDS = CHUNK_BYTES / (RATE * 2)
 STALL_CHECK = 2.0      # s without a buffer: make sure the receiver is still plugged in
@@ -42,6 +45,43 @@ for name in ["waveInPrepareHeader", "waveInAddBuffer", "waveInUnprepareHeader"]:
     getattr(win, name).argtypes = [c.c_void_p, c.POINTER(Header), w.UINT]
 for name in ["waveInStart", "waveInReset", "waveInClose"]:
     getattr(win, name).argtypes = [c.c_void_p]
+CALLBACK_EVENT = 0x50000   # waveInOpen: set this event whenever a buffer is full
+LOOK = 0.25                # s: the longest sleep without a full buffer (the stall watch looks then)
+kernel32 = c.WinDLL('kernel32', use_last_error=True)
+kernel32.CreateEventW.argtypes = [c.c_void_p, w.BOOL, w.BOOL, w.LPCWSTR]
+kernel32.CreateEventW.restype = c.c_void_p
+for name in ["SetEvent", "CloseHandle"]:
+    getattr(kernel32, name).argtypes = [c.c_void_p]
+kernel32.WaitForSingleObject.argtypes = [c.c_void_p, w.DWORD]
+
+
+class Signal:
+    """A Windows event: WinMM sets it whenever a buffer is full, close() to stop. The capture thread
+    sleeps until then - up to 0.14.13 it looked every 5 ms, 200 times a second all day long while a
+    pen was plugged in - and takes a full buffer at once instead of up to 5 ms late."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.handle = kernel32.CreateEventW(None, False, False, None)   # auto-reset
+        if not self.handle:
+            raise OSError('麦克风信号创建失败，Windows 错误 %d' % c.get_last_error())
+
+    def set(self):
+        with self.lock:
+            if self.handle:
+                kernel32.SetEvent(self.handle)
+
+    def wait(self, seconds):
+        """The capture thread's sleep (it alone waits, and it alone closes)."""
+        kernel32.WaitForSingleObject(self.handle, int(seconds * 1000))
+
+    def close(self):
+        with self.lock:
+            handle, self.handle = self.handle, None
+            if handle:
+                kernel32.CloseHandle(handle)
+
+    __del__ = close   # a capture that was never started
 
 
 def label(device, what):
@@ -78,6 +118,10 @@ def wave_inputs():
     return found
 
 
+class NotPluggedIn(RuntimeError):
+    """No receiver of this model is here: nothing is wrong with the microphone or the engine."""
+
+
 def find_device(device='baseus', parent=None, tree=None):
     """The microphone of the receiver `parent` (its USB instance id) when given and
     mappable; otherwise the single microphone whose name matches, as before."""
@@ -85,7 +129,7 @@ def find_device(device='baseus', parent=None, tree=None):
     from .rawinput import devices
     profile = get_profile(device)
     if not any(profile['identity'] in d['path'] for d in devices(all_supported=True)):
-        raise RuntimeError('未连接所选设备：' + profile['name'])
+        raise NotPluggedIn('未连接所选设备：' + profile['name'])
     inputs = wave_inputs()
     named = [(index, name) for index, name in inputs
              if profile['microphone'].casefold() in name.casefold()]
@@ -168,9 +212,12 @@ class AudioCapture:
         self.parent = (target or {}).get('parent')
         self.settle = settle
         self.stopped = threading.Event()
+        self.signal = Signal()   # a full buffer, or the stop
         self.ready = threading.Event()
+        self._started = False
         self.thread = None
         self.error = None
+        self.absent = False  # the error is NotPluggedIn
         self.endpoint = None  # {'index', 'name', 'path'} once opened (diagnostics)
 
     def start(self):
@@ -179,8 +226,8 @@ class AudioCapture:
         if not self.ready.wait(5):
             self.close()
             raise RuntimeError(label(self.device, '麦克风') + "启动超时")
-        if self.error:
-            raise RuntimeError(self.error)
+        if not self._started:
+            raise (NotPluggedIn if self.absent else RuntimeError)(self.error)
 
     def _run(self):
         handle = c.c_void_p()
@@ -193,7 +240,8 @@ class AudioCapture:
                 path = None
             self.endpoint = {'index': index, 'name': name, 'path': path}
             fmt = Format(1, 1, RATE, RATE * 2, 2, 16, 0)
-            check(win.waveInOpen(c.byref(handle), index, c.byref(fmt), 0, 0, 0), "open", self.device)
+            check(win.waveInOpen(c.byref(handle), index, c.byref(fmt), self.signal.handle or 0, 0, CALLBACK_EVENT),
+                  "open", self.device)
             for _ in range(8):
                 buf = c.create_string_buffer(CHUNK_BYTES)
                 buffers.append(buf)
@@ -206,6 +254,7 @@ class AudioCapture:
             # Unplugging is caught within STALL_CHECK; the periodic identity re-check
             # only guards a different device reusing the name.
             watch = StallWatch(self._check_present, name=label(self.device, '麦克风'))
+            self._started = True
             self.ready.set()
             # WinMM fills input buffers in the order they were queued: take them in that order
             # too, or after a stall (6, 7 and 0 done) the newest 50 ms would be sent first.
@@ -229,18 +278,46 @@ class AudioCapture:
                     check(win.waveInAddBuffer(handle, c.byref(header), c.sizeof(header)), "requeue", self.device)
                     cursor = (cursor + 1) % len(headers)
                 watch.check()
-                self.stopped.wait(0.005)
+                self.signal.wait(LOOK)
         except Exception as exc:
-            self.error = str(exc)
-            self.ready.set()
-            if not self.stopped.is_set():
-                self.on_error(self.error)
+            self.error, self.absent = str(exc), isinstance(exc, NotPluggedIn)
         finally:
             if handle.value:
-                win.waveInReset(handle)
-                for header in headers:
-                    win.waveInUnprepareHeader(handle, c.byref(header), c.sizeof(header))
-                win.waveInClose(handle)
+                for _ in range(CLOSE_TRIES):
+                    win.waveInReset(handle)
+                    headers = [header for header in headers
+                               if win.waveInUnprepareHeader(handle, c.byref(header), c.sizeof(header))]
+                    # Closed, or gone with its device (any other answer will not change).
+                    if win.waveInClose(handle) != WAVERR_STILLPLAYING:
+                        self.signal.close()
+                        break
+                    time.sleep(CLOSE_PAUSE)
+                else:
+                    _kept.append((headers, buffers, self.signal))   # (it may still set the event too)
+            else:
+                self.signal.close()
+        # After the close, as either of these may open the same endpoint again at once - and always:
+        # a driver that keeps the handle must not keep a lost microphone quiet.
+        if not self._started:
+            self.ready.set()
+        elif self.error is not None and not self.stopped.is_set():
+            self.on_error(self.error)
+
+    def adopt(self, target):
+        """Opened by name, before Windows could tell its receiver: whether this open microphone is
+        `target`'s own. It then stays open, watched as that receiver's from now on."""
+        path, parent = (self.endpoint or {}).get('path'), (target or {}).get('parent')
+        if self.parent or not path or not parent:
+            return False
+        from .devices import get_profile
+        from .instances import usb_parent
+        try:
+            if usb_parent(path, get_profile(self.device)['identity']) != parent.upper():
+                return False
+        except Exception:
+            return False
+        self.target, self.parent = target, parent
+        return True
 
     def _check_present(self):
         """Raise when this receiver is gone or another device took the microphone's name."""
@@ -258,6 +335,7 @@ class AudioCapture:
 
     def close(self):
         self.stopped.set()
+        self.signal.set()   # wakes the capture thread now
         if self.thread and self.thread is not threading.current_thread():
             self.thread.join(3)
             if self.thread.is_alive():

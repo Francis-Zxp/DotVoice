@@ -8,12 +8,14 @@ import {
   AlertTriangle, ChevronDown, Cloud, Keyboard, Link2, Mic, RefreshCw, ShieldCheck, Sparkles, X, Zap,
 } from 'lucide-react';
 import { useEffect, useState, type CSSProperties, type ReactNode } from 'react';
-import { ComboEditor, HelpLink, SecretField, setEngine, StatusDot, TestButton, TextField, useEngineData } from '../components/EngineParts';
+import { ComboEditor, HelpLink, KeyForm, SecretField, setEngine, StatusDot, TestButton, TextField, useEngineData } from '../components/EngineParts';
 import { Glass, Segmented, SettingRow, spring, Switch, Tip } from '../components/ui';
 import {
-  DASHSCOPE_MODELS, doubaoHint, ENGINE_TITLE, ENGINE_TONE, ENGINE_TONE_TEXT, engineToneVars, ENGINES, HELP, hotkeyWarnings, missing, polishMissing,
-  SECRET, secretSet, STYLE_TEXT, suggestDoubao, switchText, VOLC_ENDPOINTS, VOLC_RESOURCES,
+  BAILIAN_KEY_HINT, BAILIAN_REGION_HINT, bailianConsole, dashscopeModels, dashscopeRegion, doubaoHint, ENGINE_TITLE, ENGINE_TONE, ENGINE_TONE_TEXT,
+  engineToneVars, ENGINES, HELP, hotkeyWarnings, missing, polishMissing, SECRET, secretSet, STYLE_TEXT, suggestDoubao, switchText,
+  VOLC_ENDPOINTS, VOLC_RESOURCES,
 } from '../lib/engine';
+import { remoteInput } from '../lib/openless';
 import { useStore } from '../lib/store';
 import type { EngineKind, EnginePrefs, HotkeyApp, HotkeyDetect, OpenLessStatus, PolishStyle, Prefs } from '../lib/types';
 
@@ -38,10 +40,11 @@ export function EngineSection({ prefs }: { prefs: Prefs }) {
   const [view, setView] = useState<EngineKind>(current);
   const data = useEngineData();
   useEffect(() => setView(current), [current]);
-  const failing = phase === 'error' || !!info.error;
+  const failing = phase === 'error' || !!info.error || (!!secrets && !!missing(current, engine, secrets));
   // Not while the Doubao form is open: its header already offers the same switch.
   const hint = view !== 'volc' && suggestDoubao(engine, secrets, info);
   return (
+    <KeyForm>
     <Glass className="engine-panel">
       <DoubaoHint show={hint} current={info.kind === current ? info.label : ENGINE_TITLE[current]} />
       <div className="engine-grid" role="group" aria-label="选择语音引擎">
@@ -64,6 +67,7 @@ export function EngineSection({ prefs }: { prefs: Prefs }) {
         </motion.div>
       </AnimatePresence>
     </Glass>
+    </KeyForm>
   );
 }
 
@@ -78,7 +82,8 @@ function cardStatus(kind: EngineKind, engine: EnginePrefs, secrets: ReturnType<t
     if (!openless) return '';
     if (!openless.installed) return '未检测到 OpenLess';
     if (!openless.running) return '已安装 · 未运行';
-    return openless.remote_input && openless.paired ? '运行中 · 远程输入已开' : '运行中 · 远程输入未开';
+    const remote = remoteInput(openless);
+    return remote === 'on' ? '运行中 · 远程输入已开' : remote === 'unknown' ? '运行中' : '运行中 · 远程输入未开';
   }
   const found = (hotkeys?.apps ?? []).filter((a) => a.detected && !a.builtin);
   return found.length ? `检测到 ${found.slice(0, 2).map((a) => a.name).join('、')}` : hotkeys ? '可桥接 Windows 语音输入等' : '';
@@ -158,9 +163,11 @@ function FormHeader({ kind, engine, current, title }: { kind: EngineKind; engine
   const state = useStore((s) => s.state);
   const [busy, setBusy] = useState(false);
   const why = secrets || kind === 'openless' || kind === 'hotkey' ? missing(kind, engine, secrets) : '正在读取密钥状态…';
-  const problem = current ? (info.error || (state.phase === 'error' ? state.message : '')) : '';
+  // The engine in use whose key was cleared since: no green 正在使用, and it says what is missing.
+  const lacking = current && secrets ? missing(kind, engine, secrets) : null;
+  const problem = current ? (info.error || (state.phase === 'error' ? state.message : '') || (lacking ? `${lacking}，才能用它识别` : '')) : '';
   // The same test as the engine's card: its header chip never reads a green 正在使用 beside a problem.
-  const bad = current && (state.phase === 'error' || !!info.error);
+  const bad = current && (state.phase === 'error' || !!info.error || !!lacking);
   async function use() {
     setBusy(true);
     await setEngine({ kind });
@@ -259,25 +266,26 @@ function VolcForm({ engine }: { engine: EnginePrefs }) {
 
 function DashscopeForm({ engine }: { engine: EnginePrefs }) {
   const dash = engine.dashscope;
-  const models = DASHSCOPE_MODELS.some((m) => m.id === dash.model)
-    ? DASHSCOPE_MODELS.map((m) => ({ value: m.id as string, label: m.label }))
-    : [...DASHSCOPE_MODELS.map((m) => ({ value: m.id as string, label: m.label })), { value: dash.model, label: dash.model }];
+  const offered = dashscopeModels(dash.region);
+  const models = offered.some((m) => m.id === dash.model)
+    ? offered.map((m) => ({ value: m.id as string, label: m.label }))
+    : [...offered.map((m) => ({ value: m.id as string, label: m.label })), { value: dash.model, label: dash.model }];
   return (
     <div className="engine-rows">
-      <SettingRow title="API Key" description="在阿里云百炼控制台的「API Key」页面创建（需用主账号开通百炼服务）。">
+      <SettingRow title="API Key" description={BAILIAN_KEY_HINT}>
         <SecretField name={SECRET.dashscope} label="百炼 API Key" />
       </SettingRow>
-      <SettingRow title="模型" description="Fun-ASR 中文、方言和中英混说更准；Paraformer 更省。">
+      <SettingRow title="模型" description={dash.region === 'intl' ? '新加坡地域只提供 Fun-ASR（Paraformer 只在北京）。' : 'Fun-ASR 中文、方言和中英混说更准；Paraformer 更省。'}>
         <Segmented label="百炼模型" size="sm" value={dash.model} onChange={(model) => setEngine({ dashscope: { model } })} options={models} />
       </SettingRow>
-      <SettingRow title="地域" description="北京与新加坡的 API Key 不通用：国际站账号选新加坡。">
-        <Segmented label="百炼地域" size="sm" value={dash.region} onChange={(region) => setEngine({ dashscope: { region } })}
+      <SettingRow title="地域" description={BAILIAN_REGION_HINT}>
+        <Segmented label="百炼地域" size="sm" value={dash.region} onChange={(region) => setEngine({ dashscope: dashscopeRegion(region, dash.model) })}
           options={[{ value: 'cn', label: '北京' }, { value: 'intl', label: '新加坡' }]} />
       </SettingRow>
       <TestButton kind="dashscope">
         <span className="engine-help">
           <HelpLink url={HELP.bailianKey}>如何获取 API Key</HelpLink>
-          <HelpLink url={HELP.bailianConsole}>百炼控制台</HelpLink>
+          <HelpLink url={bailianConsole(dash.region)}>百炼控制台</HelpLink>
         </span>
       </TestButton>
     </div>
@@ -345,9 +353,9 @@ function PolishForm({ engine }: { engine: EnginePrefs }) {
 }
 
 function OpenLessPanel({ status, loading, onRefresh }: { status: OpenLessStatus | null; loading: boolean; onRefresh: () => void }) {
-  const remote = status?.remote_input && status.paired;
+  const remote = status ? remoteInput(status) : 'unknown';
   // Installed, running and paired: the how-to has done its job and steps aside.
-  const ready = !!status?.installed && !!status.running && !!remote;
+  const ready = !!status?.installed && !!status.running && remote === 'on';
   return (
     <div className="engine-rows">
       <div className="setting-row flex-wrap gap-2.5">
@@ -355,8 +363,9 @@ function OpenLessPanel({ status, loading, onRefresh }: { status: OpenLessStatus 
           <>
             <StatusDot tone={status.installed ? 'ok' : 'off'}>{status.installed ? '已安装' : '未检测到 OpenLess'}</StatusDot>
             <StatusDot tone={status.running ? 'ok' : 'off'}>{status.running ? '正在运行' : '未运行'}</StatusDot>
-            <StatusDot tone={remote ? 'ok' : status.remote_input === false ? 'bad' : 'off'}>
-              {remote ? `远程输入已开启${status.port ? ` · 端口 ${status.port}` : ''}` : status.remote_input === false ? '远程输入已关闭' : '远程输入未配对'}
+            <StatusDot tone={remote === 'on' ? 'ok' : remote === 'off' ? 'bad' : 'off'}>
+              {remote === 'on' ? `远程输入已开启${status.port ? ` · 端口 ${status.port}` : ''}`
+                : remote === 'off' ? '远程输入已关闭' : remote === 'unpaired' ? '远程输入未配对' : '读不到远程输入设置'}
             </StatusDot>
           </>
         ) : <span className="faint text-[12.5px]">{loading ? '正在检查 OpenLess…' : '暂时无法检查 OpenLess，请点“刷新”重试'}</span>}

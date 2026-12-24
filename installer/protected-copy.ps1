@@ -336,7 +336,10 @@ function Get-DotVoiceProtectedStatus {
         $task = Get-DotVoiceTaskInfo $Paths
         foreach ($key in @('task_exists', 'task_ours', 'task_enabled', 'protected_task', 'task_secure', 'task_path', 'legacy_task')) { $result[$key] = $task.$key }
     } catch { $result.error = '无法读取管理员启动任务。' }
-    try { $source = Get-DotVoiceSource $Paths.Source; $result.source_version=$source.version; $result.source_verified=$true } catch { $result.error = $_.Exception.Message }
+    # A fault of the ordinary install folder says nothing about the administrator copy: it is reported
+    # (below), and nothing is offered from that folder.
+    $sourceError = $null
+    try { $source = Get-DotVoiceSource $Paths.Source; $result.source_version=$source.version; $result.source_verified=$true } catch { $sourceError = $_.Exception.Message }
     if (Test-Path -LiteralPath $Paths.Protected) {
         try {
             $pinPath = Join-Path $Paths.Protected 'pinned.json'
@@ -357,6 +360,7 @@ function Get-DotVoiceProtectedStatus {
     }
     if ($result.error) { $result.agent_capable=$false }
     if ($result.protected_task -and !$result.task_secure) { $result.pin_ok=$false; $result.agent_capable=$false; $result.current=$false; $result.refresh_available=$false; $result.error='管理员启动任务权限不安全，建议重新加固。' }
+    if (!$result.error) { $result.error = $sourceError }
     try {
         $failurePath = Join-Path $Paths.Protected 'Temp\ui-failure.json'
         if (Test-Path -LiteralPath $failurePath -ErrorAction Stop) {
@@ -598,6 +602,15 @@ function Remove-DotVoiceProtectedTree {
     [IO.Directory]::Delete($full, $true)
 }
 
+function Remove-DotVoiceOldBackups {
+    # Left by an update that could not delete the files it had replaced, or the copy it had staged
+    # (a scanner held one open). Until 0.14.12 a staged copy was never removed.
+    param($Paths)
+    foreach ($old in @(Get-ChildItem -LiteralPath $Paths.Parent -Directory -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^DotVoice-(backup|stage)-[a-f0-9]{32}$' })) {
+        try { Remove-DotVoiceProtectedTree $old.FullName $Paths.Parent } catch { }
+    }
+}
+
 function Install-DotVoiceProtectedCopy {
     param($Paths, $Source, [string]$UserSid)
     Assert-DotVoiceNoReparse $Paths.Parent
@@ -632,17 +645,28 @@ function Install-DotVoiceProtectedCopy {
             if ($stopped.TaskXml) { Restore-DotVoiceTask $stopped $UserSid -DeferResume }
             elseif ((Get-DotVoiceTaskInfo $Paths).task_exists) { (Get-DotVoiceScheduler).DeleteTask('DotVoice (管理员)', 0) }
         }
-        if ($published) { Remove-DotVoiceProtectedTree $Paths.Protected $Paths.Parent }
+        if ($published) {
+            # A file the scanner still holds must not stop the old copy coming back: what is left of
+            # the new one moves aside (to the stage name, cleaned below or by a later update).
+            try { Remove-DotVoiceProtectedTree $Paths.Protected $Paths.Parent }
+            catch { if (Test-Path -LiteralPath $Paths.Protected) { Move-Item -LiteralPath $Paths.Protected -Destination $stage -ErrorAction SilentlyContinue } }
+        }
         if ($hadPrevious) { Move-Item -LiteralPath $backup -Destination $Paths.Protected -ErrorAction Stop }
         if ($stopped -and $stopped.TaskXml) { Resume-DotVoiceProtectedCopy $stopped }
         throw
     } finally {
-        if (Test-Path -LiteralPath $stage) { Remove-DotVoiceProtectedTree $stage $Paths.Parent }
+        # Never in place of the reason the update failed (until 0.14.12 a held file's "access denied"
+        # replaced it, and the staged copy stayed in Program Files).
+        if (Test-Path -LiteralPath $stage) { try { Remove-DotVoiceProtectedTree $stage $Paths.Parent } catch { } }
     }
+    # Committed: nothing from here on is a failed update, and none may read as one ("设置未更改"). Old files
+    # that cannot go now go with the next update, or when the switch is turned off. And this was asked
+    # for: a task that had been disabled before (by hand, by a rollback) is to run again.
+    if ($stopped) { $stopped.WasEnabled = $true }
     try {
-        if ($hadPrevious) { Remove-DotVoiceProtectedTree $backup $Paths.Parent }
-    } catch { throw ('管理员组件已更新，但旧副本无法清理，已保留：' + $backup) }
-    finally { Resume-DotVoiceProtectedCopy $stopped }
+        if ($hadPrevious) { try { Remove-DotVoiceProtectedTree $backup $Paths.Parent } catch { } }
+        Remove-DotVoiceOldBackups $Paths
+    } finally { Resume-DotVoiceProtectedCopy $stopped }
 }
 
 function Assert-DotVoiceAdministrator {
@@ -669,6 +693,7 @@ function Invoke-DotVoiceProtectedCopy {
             if ($task.task_exists) { (Get-DotVoiceScheduler).DeleteTask('DotVoice (管理员)', 0) }
             if (Test-Path -LiteralPath $paths.Protected) { Remove-DotVoiceProtectedTree $paths.Protected $paths.Parent }
         } catch { Restore-DotVoiceTask $stopped $UserSid; throw }
+        Remove-DotVoiceOldBackups $paths
     } else {
         $source = Get-DotVoiceSource $paths.Source
         if ($Action -eq 'Refresh') {

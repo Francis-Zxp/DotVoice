@@ -33,6 +33,8 @@ export class FrameWatchdog {
 }
 
 const LITE_KEY = 'dotvoice.glass-lite';
+/** ms after a window woke (lib/rest): everything is painted anew, slowly, whatever the PC can do. */
+const SETTLE = 1000;
 const savedLite = () => {
   try { return localStorage.getItem(LITE_KEY) === '1'; } catch { return false; }
 };
@@ -45,7 +47,7 @@ export function installGlassPolicy(appearance: Prefs['appearance'] | undefined) 
     const root = document.documentElement;
     const media = [matchMedia('(prefers-reduced-transparency: reduce)'), matchMedia('(prefers-contrast: more)'), matchMedia('(forced-colors: active)')];
     let lite = savedLite(), finished = false;
-    let raf = 0, until = 0, last = 0;
+    let raf = 0, until = 0, last = 0, settled = 0;
     const watch = new FrameWatchdog();
     const sync = () => {
       const mode = glassMode({ theme: appearance?.theme ?? 'system',
@@ -72,7 +74,7 @@ export function installGlassPolicy(appearance: Prefs['appearance'] | undefined) 
       else last = 0;
     };
     const activity = (event: Event) => {
-      if (finished || !root.classList.contains('lg') || root.classList.contains('reduced') || document.hidden) return;
+      if (finished || !root.classList.contains('lg') || root.classList.contains('reduced') || document.hidden || performance.now() < settled) return;
       const duration = event instanceof CustomEvent ? Number(event.detail) || 500 : 500;
       until = performance.now() + duration;
       if (!raf) raf = requestAnimationFrame(frame);
@@ -80,7 +82,7 @@ export function installGlassPolicy(appearance: Prefs['appearance'] | undefined) 
     const storage = (event: StorageEvent) => {
       if (event.key === LITE_KEY) { lite = savedLite(); sync(); }
     };
-    const visibility = () => { cancelAnimationFrame(raf); raf = 0; last = 0; };
+    const visibility = () => { cancelAnimationFrame(raf); raf = 0; last = 0; settled = performance.now() + SETTLE; };
     sync();
     media.forEach((m) => m.addEventListener('change', sync));
     window.addEventListener('lg-activity', activity);

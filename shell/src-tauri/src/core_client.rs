@@ -47,16 +47,20 @@ pub enum Line {
 }
 
 pub fn parse_line(line: &str) -> Line {
-    let Ok(message) = serde_json::from_str::<Value>(line) else { return Line::Ignored };
-    if let Some(event) = message.get("event").and_then(Value::as_str) {
-        return Line::Event(event.to_string(), message.get("data").cloned().unwrap_or(Value::Null));
+    serde_json::from_str::<Value>(line).map_or(Line::Ignored, line_of)
+}
+
+/// A message of the core's, already decoded (the agent's pipe hands those over).
+fn line_of(mut message: Value) -> Line {
+    if let Some(event) = message.get("event").and_then(Value::as_str).map(str::to_string) {
+        return Line::Event(event, message.get_mut("data").map(Value::take).unwrap_or(Value::Null));
     }
     match message.get("id").and_then(Value::as_u64) {
         Some(id) => Line::Reply(
             id,
             match message.get("error") {
                 Some(error) => Err(error.as_str().unwrap_or("核心返回错误").to_string()),
-                None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
+                None => Ok(message.get_mut("result").map(Value::take).unwrap_or(Value::Null)),
             },
         ),
         None => Line::Ignored,
@@ -306,7 +310,7 @@ fn core_command(smoke: bool) -> Result<Command, String> {
 }
 
 fn allowed_url(url:&str) -> bool {
-    url.starts_with("https://github.com/") || ["https://www.volcengine.com/docs/6561/1354869","https://console.volcengine.com/","https://help.aliyun.com/zh/model-studio/get-api-key","https://bailian.console.aliyun.com/"].contains(&url)
+    url.starts_with("https://github.com/") || ["https://www.volcengine.com/docs/6561/1354869","https://console.volcengine.com/","https://help.aliyun.com/zh/model-studio/get-api-key","https://bailian.console.aliyun.com/","https://modelstudio.console.alibabacloud.com/"].contains(&url)
 }
 
 fn open_target(target:&str) -> Result<(),String> {
@@ -754,12 +758,16 @@ impl<R: Runtime> CoreClient<R> {
     fn attach_agent(self: &Arc<Self>) -> Result<(), String> {
         let copy = crate::protected::quick_status();
         if !crate::protected::task_can_start(&copy) { return Err("管理员组件需要更新，点声已使用普通模式，请重新加固。".into()); }
-        // Another version's agent would refuse the hello anyway; never start one just to hear it.
-        if copy["protected_version"].as_str() != Some(env!("CARGO_PKG_VERSION")) { return Err(crate::agent_pipe::VERSION_MISMATCH.into()); }
+        // Another version's agent refuses the hello: never start one just to hear it. One already
+        // waiting (the logon task's own, which opened this interface) is told all the same: refusing
+        // makes it let go of its core at once, not after the 90 s it waits for an interface, and
+        // until then no local core can start.
+        let other_version = copy["protected_version"].as_str() != Some(env!("CARGO_PKG_VERSION"));
         if self.running.lock().unwrap().is_some() || self.exiting.load(Ordering::SeqCst) != 0 {return Err("普通核心尚未退出".into());}
         let verify = |image: &Path, _: &str| crate::protected::verify_agent_image(image, &copy);
         let mut connection = match crate::agent_pipe::connect_with(Duration::from_millis(300), verify) {
             Ok(connection) => connection,
+            Err(_) if other_version => return Err(crate::agent_pipe::VERSION_MISMATCH.into()),
             Err(_) => {
                 crate::elevation::start_agent_task(&copy)?;
                 // The agent verifies every pinned file before it opens its pipe (a few seconds,
@@ -802,19 +810,17 @@ impl<R: Runtime> CoreClient<R> {
 
     fn read_agent(self: Arc<Self>, mut reader: File, pid: u32) {
         let mut input = Vec::new();
-        let mut heard = Instant::now();
         loop {
-            match crate::agent_pipe::try_read_frame(&mut reader, &mut input) {
+            // Asleep until the agent sends something (or its end closes); see next_frame.
+            match crate::agent_pipe::next_frame(&mut reader, &mut input, Duration::from_secs(30)) {
                 Ok(Some(message)) => {
-                    heard = Instant::now();
                     let Some(_ownership) = self.message_ownership() else { continue };
                     let current = self.remote.lock().unwrap().as_ref().is_some_and(|r|r.peer.pid()==pid);
                     if current {
-                        self.receive(parse_line(&message.to_string()));
+                        self.receive(line_of(message));
                     }
                 }
-                // Prompt during a session, gentle on the battery once the core has been quiet.
-                Ok(None) => std::thread::sleep(Duration::from_millis(if heard.elapsed() > Duration::from_secs(3) { 20 } else { 8 })),
+                Ok(None) => {}
                 Err(_) => break,
             }
         }

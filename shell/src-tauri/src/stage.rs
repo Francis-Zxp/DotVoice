@@ -1,8 +1,8 @@
 //! Present-mode stage: a transparent, click-through, never-activated window
-//! that covers the monitor under the cursor. It draws the laser dot, the
+//! that covers one monitor. It draws the laser dot, the
 //! spotlight and annotations. While something is shown, the cursor position is
-//! streamed to it once per display frame (DwmFlush), and the stage follows the
-//! cursor to another monitor.
+//! streamed to it once per display frame (DwmFlush). Only an active tool or pen
+//! moves the stage to another monitor, so finished annotations stay in place.
 //!
 //! While the laser or spotlight is on, the system pointer can be hidden so only
 //! the red dot shows, like a hardware presenter. For the laser the pointer is not
@@ -43,14 +43,42 @@ struct Placement {
     scale: f64,
 }
 
+impl Placement {
+    fn contains(self, x: i32, y: i32) -> bool {
+        x >= self.x && y >= self.y && x < self.x + self.width as i32 && y < self.y + self.height as i32
+    }
+
+    fn cursor_event(self, x: i32, y: i32) -> serde_json::Value {
+        json!({
+            "x": (x - self.origin_x) as f64 / self.scale, "y": (y - self.origin_y) as f64 / self.scale,
+            "screen": format!("{},{}", self.x, self.y),
+        })
+    }
+
+    fn scale_percent(self) -> u32 {
+        (self.scale * 100.0).round().clamp(100.0, 400.0) as u32
+    }
+
+    fn laser_scale_for_sample(self, moved: bool, pressed: bool) -> Option<u32> {
+        (moved || pressed).then(|| self.scale_percent())
+    }
+}
+
+/// The ⑤ tools the stage draws. The magnifier has a window of its own and the plain air mouse
+/// draws nothing: used on another monitor they leave the stage, and its ink, where it is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HeldTool { Laser, Spotlight }
+
+/// (⑤ held tool, ② laser latched, annotation pen down)
+type Pointer = (Option<HeldTool>, bool, bool);
+
 #[derive(Default)]
 pub struct StageState {
     pub active: Mutex<bool>,
     pub changed: Condvar,
     pub shown: AtomicBool,
     placement: Mutex<Option<Placement>>,
-    /// (⑤ held: Some(is laser) / None, ② laser latched, annotation pen down)
-    pointer: Mutex<(Option<bool>, bool, bool)>,
+    pointer: Mutex<Pointer>,
     look: Mutex<Look>,
 }
 
@@ -78,8 +106,12 @@ pub fn prepare(window: &WebviewWindow) {
     }
 }
 
+fn follows_cursor((held, latched, pen_down): Pointer) -> bool {
+    held.is_some() || latched || pen_down
+}
+
 /// Move the stage over the monitor that contains (x, y).
-fn place(window: &WebviewWindow, state: &StageState, x: i32, y: i32) {
+fn place<R: Runtime>(window: &WebviewWindow<R>, x: i32, y: i32) -> Option<Placement> {
     let monitors = window.available_monitors().unwrap_or_default();
     if let Some(m) = monitors.iter().find(|m| {
         let (p, s) = (m.position(), m.size());
@@ -93,7 +125,7 @@ fn place(window: &WebviewWindow, state: &StageState, x: i32, y: i32) {
         let _ = window.set_position(PhysicalPosition::new(p.x, p.y));
         let origin = window.inner_position().map(|o| (o.x, o.y)).unwrap_or((p.x, p.y));
         let scale = window.scale_factor().unwrap_or_else(|_| m.scale_factor());
-        *state.placement.lock().unwrap() = Some(Placement {
+        return Some(Placement {
             x: p.x,
             y: p.y,
             width: s.width,
@@ -103,20 +135,50 @@ fn place(window: &WebviewWindow, state: &StageState, x: i32, y: i32) {
             scale,
         });
     }
+    None
+}
+
+fn send_cursor<R: Runtime>(app: &AppHandle<R>, state: &StageState, placement: &mut Option<Placement>, x: i32, y: i32, pressed: bool) -> bool {
+    let outside = !placement.is_some_and(|p| p.contains(x, y));
+    if outside {
+        // A hide can hold pointer while waiting for the UI thread. Skip this frame.
+        if !pressed && !state.pointer.try_lock().is_ok_and(|p| follows_cursor(*p)) {
+            return false;
+        }
+        let Some(window) = app.get_webview_window("stage") else { return false };
+        let Some(p) = place(&window, x, y) else { return false };
+        *placement = Some(p);
+    }
+    if let Some(p) = placement {
+        if let Some(scale) = p.laser_scale_for_sample(outside, pressed) { rescale_laser(state, scale); }
+        let _ = app.emit_to("stage", "stage://cursor", p.cursor_event(x, y));
+    }
+    true
+}
+
+fn sample_press<R: Runtime>(app: &AppHandle<R>, state: &StageState, first_show: bool) {
+    // Queue the press position before the core event, even for a stationary tap.
+    // The frame thread takes the same lock before sampling, so a stale frame cannot follow it.
+    let mut placement = state.placement.lock().unwrap();
+    if app.get_webview_window("stage").is_some() {
+        if first_show { *placement = None; }
+        let (x, y) = cursor();
+        send_cursor(app, state, &mut placement, x, y, true);
+    }
 }
 
 /// Cover the monitor under the cursor and start streaming its position.
 pub fn show(app: &AppHandle) {
     let Some(window) = app.get_webview_window("stage") else { return };
+    crate::rest::wake(app, "stage");   // a preview from the settings, outside the mode
     let state = app.state::<StageState>();
-    if !state.shown.swap(true, Ordering::SeqCst) {
-        let (x, y) = cursor();
-        place(&window, &state, x, y);
+    let already_shown = state.shown.swap(true, Ordering::SeqCst);
+    sample_press(app, &state, !already_shown);
+    if !already_shown {
         crate::overlay::show(&window);
     }
     *state.active.lock().unwrap() = true;
     state.changed.notify_all();
-    rescale_laser(&state);
 }
 
 /// The page found nothing left to draw. Ignored while ⑤ is held, ② latched or the pen
@@ -128,7 +190,7 @@ pub fn hide_if_idle<R: Runtime>(app: &AppHandle<R>) {
     // Never wait for it on the main thread: the reader's hide() holds it while ShowWindow
     // waits for the main thread.
     let Ok(mut pointer) = state.pointer.try_lock() else { return };
-    if *pointer == (None, false, false) {
+    if !follows_cursor(*pointer) {
         hide_locked(app, &state, &mut pointer);
     }
 }
@@ -139,7 +201,7 @@ pub fn hide<R: Runtime>(app: &AppHandle<R>) {
     hide_locked(app, &state, &mut pointer);
 }
 
-fn hide_locked<R: Runtime>(app: &AppHandle<R>, state: &StageState, pointer: &mut (Option<bool>, bool, bool)) {
+fn hide_locked<R: Runtime>(app: &AppHandle<R>, state: &StageState, pointer: &mut Pointer) {
     *state.active.lock().unwrap() = false;
     state.changed.notify_all();
     if state.shown.swap(false, Ordering::SeqCst) {
@@ -148,6 +210,7 @@ fn hide_locked<R: Runtime>(app: &AppHandle<R>, state: &StageState, pointer: &mut
             if let Ok(h) = window.hwnd() {
                 unsafe { ShowWindow(h.0 as _, SW_HIDE) };
             }
+            crate::rest::later(app, "stage");
         }
     }
     *pointer = (None, false, false);
@@ -156,37 +219,38 @@ fn hide_locked<R: Runtime>(app: &AppHandle<R>, state: &StageState, pointer: &mut
 
 /// The annotation pen went down (a stroke starts) or up.
 pub fn annotate<R: Runtime>(app: &AppHandle<R>, down: bool) {
-    app.state::<StageState>().pointer.lock().unwrap().2 = down;
+    let state = app.state::<StageState>();
+    // A sampled cross-monitor point must reach the page before pen-up ends its stroke.
+    let _frame = (!down).then(|| state.placement.lock().unwrap());
+    state.pointer.lock().unwrap().2 = down;
 }
 
 /// Pointer events from the core: track what is shown and hide/restore the system cursor.
 pub fn pointer<R: Runtime>(app: &AppHandle<R>, tool: &str, active: bool, latched: bool, hide_cursor: bool) {
     let state = app.state::<StageState>();
-    let draws = tool == "laser" || tool == "spotlight";
     let (held, latch) = {
         let mut pointer = state.pointer.lock().unwrap();
         if latched {
             pointer.1 = active;
         } else {
-            pointer.0 = (active && draws).then_some(tool == "laser");
+            pointer.0 = match tool {
+                "laser" if active => Some(HeldTool::Laser),
+                "spotlight" if active => Some(HeldTool::Spotlight),
+                _ => None,
+            };
         }
         (pointer.0, pointer.1)
     };
     let look = if !hide_cursor {
         Look::Normal
-    } else if latch || held == Some(true) {
-        Look::Laser(current_scale(&state))
-    } else if held == Some(false) {
+    } else if latch || held == Some(HeldTool::Laser) {
+        Look::Laser(state.placement.lock().unwrap().map_or(100, Placement::scale_percent))
+    } else if held == Some(HeldTool::Spotlight) {
         Look::Hidden
     } else {
         Look::Normal
     };
     set_cursor_look(app, look);
-}
-
-fn current_scale(state: &StageState) -> u32 {
-    let scale = state.placement.lock().unwrap().map(|p| p.scale).unwrap_or(1.0);
-    (scale * 100.0).round().clamp(100.0, 400.0) as u32
 }
 
 fn marker() -> std::path::PathBuf {
@@ -231,8 +295,7 @@ pub fn set_cursor_look<R: Runtime>(app: &AppHandle<R>, look: Look) {
 }
 
 /// The cursor moved to a monitor with another scale: redraw the laser core for it.
-fn rescale_laser(state: &StageState) {
-    let now = current_scale(state);
+fn rescale_laser(state: &StageState, now: u32) {
     let mut look = state.look.lock().unwrap();
     // Only while the laser is still on (a release may have restored the pointer meanwhile).
     if let Look::Laser(scale) = *look {
@@ -366,17 +429,15 @@ pub fn recover_cursor() {
 
 /// Align the cached mapping with the window's actual origin/scale, and put the
 /// window back over its monitor if Windows moved or resized it.
-fn verify_placement(app: &AppHandle, state: &StageState) {
+fn verify_placement(app: &AppHandle, placement: &mut Option<Placement>) {
     let Some(window) = app.get_webview_window("stage") else { return };
-    let Some(mut p) = *state.placement.lock().unwrap() else { return };
-    let (x, y) = cursor();
-    // A resolution/layout change may leave the cursor inside the old bounds.
-    // Compare with the current monitor, rather than resizing to stale geometry.
-    if let Ok(Some(m)) = window.monitor_from_point(x as f64, y as f64) {
+    let Some(mut p) = *placement else { return };
+    // Verify the stage's monitor even when the cursor is parked on another one.
+    if let Ok(Some(m)) = window.monitor_from_point(p.x as f64, p.y as f64) {
         let (position, size) = (m.position(), m.size());
         if (p.x, p.y, p.width, p.height) != (position.x, position.y, size.width, size.height)
             || (p.scale - m.scale_factor()).abs() > 0.001 {
-            place(&window, state, x, y);
+            if let Some(next) = place(&window, p.x, p.y) { *placement = Some(next); }
             return;
         }
     }
@@ -394,7 +455,7 @@ fn verify_placement(app: &AppHandle, state: &StageState) {
         p.origin_y = origin.y;
         p.scale = scale;
     }
-    *state.placement.lock().unwrap() = Some(p);
+    *placement = Some(p);
 }
 
 pub fn start_cursor_stream(app: AppHandle) {
@@ -417,35 +478,20 @@ pub fn start_cursor_stream(app: AppHandle) {
                 if unsafe { DwmFlush() } != 0 {
                     std::thread::sleep(Duration::from_millis(8));
                 }
+                let Ok(mut placement) = state.placement.try_lock() else { continue };
                 let (x, y) = cursor();
                 // Every 300 ms, re-read where the window really is: a DPI change can move
                 // or resize it after place() measured it, which would misplace the dot.
                 let verify = verified.elapsed() >= Duration::from_millis(300);
-                if (x, y) == last && !verify {
+                if (x, y) == last && !verify && placement.is_some_and(|p| p.contains(x, y)) {
                     continue;
                 }
-                last = (x, y);
                 if verify {
                     verified = std::time::Instant::now();
-                    verify_placement(&app, &state);
+                    verify_placement(&app, &mut placement);
                 }
-                let mut placement = *state.placement.lock().unwrap();
-                let outside = placement.map_or(true, |p| {
-                    x < p.x || y < p.y || x >= p.x + p.width as i32 || y >= p.y + p.height as i32
-                });
-                if outside {
-                    if let Some(window) = app.get_webview_window("stage") {
-                        place(&window, &state, x, y);
-                        placement = *state.placement.lock().unwrap();
-                        rescale_laser(&state);
-                    }
-                }
-                if let Some(p) = placement {
-                    let _ = app.emit_to(
-                        "stage",
-                        "stage://cursor",
-                        json!({ "x": (x - p.origin_x) as f64 / p.scale, "y": (y - p.origin_y) as f64 / p.scale }),
-                    );
+                if send_cursor(&app, &state, &mut placement, x, y, false) {
+                    last = (x, y);
                 }
             }
         })
@@ -459,6 +505,81 @@ mod tests {
     use tauri::Manager;
     use windows_sys::Win32::Graphics::Gdi::{DeleteObject, GetObjectW, BITMAP};
     use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyCursor, GetIconInfo, ICONINFO};
+
+    #[test]
+    fn an_idle_stage_stays_on_its_monitor_until_a_tool_or_pen_is_used() {
+        let app = tauri::test::mock_app();
+        app.manage(StageState::default());
+        let app = app.handle();
+        let state = app.state::<StageState>();
+        let follows = || super::follows_cursor(*state.pointer.lock().unwrap());
+        assert!(!follows(), "finished annotations stay on the projection screen");
+        for tool in ["laser", "spotlight"] {
+            pointer(app, tool, true, false, false);
+            assert!(follows(), "{tool} pressed on the other monitor");
+            pointer(app, tool, false, false, false);
+            assert!(!follows(), "{tool} released");
+        }
+        for tool in ["mouse", "magnifier"] {
+            pointer(app, tool, true, false, false);
+            assert!(!follows(), "{tool} draws nothing on the stage: the ink stays on its screen");
+            pointer(app, tool, false, false, false);
+        }
+        pointer(app, "laser", true, true, false);
+        assert!(follows(), "the latched laser follows without a held tool");
+        annotate(app, true);
+        pointer(app, "laser", false, true, false);
+        assert!(follows(), "the pen is still down");
+        annotate(app, false);
+        assert!(!follows());
+    }
+
+    #[test]
+    fn cursor_event_identifies_the_monitor_by_its_physical_origin() {
+        let p = super::Placement {
+            x: -1920, y: -100, width: 1920, height: 1080,
+            origin_x: -1918, origin_y: -99, scale: 2.0,
+        };
+        assert_eq!(p.cursor_event(-1908, -85), serde_json::json!({
+            "x": 5.0, "y": 7.0, "screen": "-1920,-100",
+        }));
+    }
+
+    #[test]
+    fn a_press_uses_the_current_dpi_even_if_a_frame_already_moved_the_stage() {
+        let p = super::Placement {
+            x: 1920, y: 0, width: 1920, height: 1080, origin_x: 1920, origin_y: 0, scale: 1.5,
+        };
+        // The frame moved while the system pointer still looked normal.
+        assert_eq!(p.laser_scale_for_sample(true, false), Some(150));
+        assert_eq!(p.laser_scale_for_sample(false, true), Some(150));
+        assert_eq!(p.laser_scale_for_sample(false, false), None);
+    }
+
+    #[test]
+    fn a_pen_release_waits_for_the_sample_in_flight() {
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        use std::time::Duration;
+        let app = tauri::test::mock_app();
+        app.manage(StageState::default());
+        let app = app.handle();
+        let state = app.state::<StageState>();
+        state.shown.store(true, Ordering::SeqCst);
+        annotate(app, true);
+        std::thread::scope(|scope| {
+            let frame = state.placement.lock().unwrap();
+            let (tx, rx) = channel();
+            scope.spawn(move || {
+                tx.send(()).unwrap();
+                annotate(app, false);
+                tx.send(()).unwrap();
+            });
+            rx.recv().unwrap();
+            assert_eq!(rx.recv_timeout(Duration::from_millis(100)), Err(RecvTimeoutError::Timeout));
+            drop(frame);
+            rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        });
+    }
 
     /// hide_cursor stays off throughout: the real system pointer is never touched here.
     #[test]

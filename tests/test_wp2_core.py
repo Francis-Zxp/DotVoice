@@ -863,7 +863,13 @@ class KeepAwakeTests(CoreCase):
         self.addCleanup(fake.stop)
         core.keep_awake = FakeAwake()
         core.power = (lambda: battery) if not callable(battery) else battery
+        self.plug(core)
         return core
+
+    @staticmethod
+    def plug(core, model='baseus'):
+        """These are about a pen that is plugged in (0.14.14: without one the stream does not play)."""
+        core.device_options = [{**d, 'present': d['id'] == model} for d in core.device_options]
 
     def test_on_battery_it_stops_after_30_idle_minutes_and_a_pen_press_restarts_it(self):
         core = self.make_awake()

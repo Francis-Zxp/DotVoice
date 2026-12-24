@@ -48,10 +48,15 @@ class FakeWinMM:
 
 
 class Steps:
-    """Stands in for capture.stopped: each wait() runs the next driver step, then the capture stops."""
+    """Stands in for capture.stopped and capture.signal: each wait() runs the next driver step, then the
+    capture stops."""
+    handle = 0
 
     def __init__(self, steps):
         self.steps, self.done = list(steps), False
+
+    def close(self):
+        pass
 
     def is_set(self):
         return self.done
@@ -75,7 +80,7 @@ class BufferOrderTests(unittest.TestCase):
         driver, got, errors = FakeWinMM(), [], []
         capture = audio.AudioCapture(got.append, errors.append, settle=0)
         counter = iter(range(1000))
-        capture.stopped = Steps([lambda size=size: driver.complete([chunk(next(counter)) for _ in range(size)])
+        capture.stopped = capture.signal = Steps([lambda size=size: driver.complete([chunk(next(counter)) for _ in range(size)])
                                  for size in batches])
         with patch('bridge.audio.win', driver), patch('bridge.audio.find_device', return_value=(0, 'Baseus')):
             capture._run()
@@ -93,7 +98,7 @@ class BufferOrderTests(unittest.TestCase):
         # length before it - not all "just now" (the cutoff would drop a late tail).
         driver, got, errors = FakeWinMM(), [], []
         capture = audio.AudioCapture(lambda pcm, began: got.append(began), errors.append, settle=0, timed=True)
-        capture.stopped = Steps([lambda: driver.complete([b'\0' * 1600 for _ in range(3)])])
+        capture.stopped = capture.signal = Steps([lambda: driver.complete([b'\0' * 1600 for _ in range(3)])])
         with patch('bridge.audio.win', driver), patch('bridge.audio.find_device', return_value=(0, 'Baseus')), \
                 patch('bridge.audio.time.monotonic', return_value=100.0):
             capture._run()
@@ -128,6 +133,7 @@ class CaptureOwnershipTests(unittest.TestCase):
         capture = control.capture = self.stuck_capture()
         control._open_capture = Mock()
         control.audio_lock, control.preroll = threading.Lock(), []
+        control.capture_gens = {'baseus': 1}
         with self.assertRaisesRegex(RuntimeError, '释放'):
             control._route({'id': 'another-pen'})
         control._open_capture.assert_not_called()

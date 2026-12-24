@@ -34,6 +34,7 @@ class StepZoomTests(unittest.TestCase):
                                      submitted=[])
         core._zoom = lambda: core_module.Core._zoom(core)
         core._submit = lambda fn, *args: core.submitted.append((fn, args))
+        core._emit_prefs = lambda: core.emit('prefs', core.prefs.snapshot())
         core._step_zoom = lambda step: core_module.Core._step_zoom(core, step)
         return core, events, saved
 

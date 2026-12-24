@@ -64,6 +64,24 @@ describe('capsule machine', () => {
     expect(m.view).toBe('hidden');
   });
 
+  it('a note whose recognition broke off never reads as simply saved', () => {
+    // Its card collapses to a chip that says so; without a card the chip comes at once. Read long enough.
+    let m = run([mode('notes'), { type: 'state', phase: 'recording', at: 1 }, { type: 'state', phase: 'processing', at: 2 },
+      { type: 'result', destination: 'notes', text: '只有前半段', at: 3, interrupted: true }]);
+    expect(m).toMatchObject({ view: 'note', interrupted: true, savedAt: 3 });
+    m = reduce(m, { type: 'timeout', token: m.token });
+    expect(m.chip).toMatchObject({ kind: 'saved', text: 'interrupted' });
+    expect(m.timer!.ms).toBeGreaterThan(3000);
+    m = run([{ type: 'result', destination: 'notes', text: '只有前半段', at: 3, interrupted: true }]);
+    expect(m.chip).toMatchObject({ kind: 'saved', text: 'interrupted' });
+    // The next recording is its own.
+    m = run([mode('notes'), { type: 'state', phase: 'recording', at: 4 }], m);
+    expect(m.interrupted).toBe(false);
+    m = run([{ type: 'state', phase: 'processing', at: 5 }, { type: 'result', destination: 'notes', text: '整段', at: 6 }], m);
+    m = reduce(m, { type: 'timeout', token: m.token });
+    expect(m.chip).toMatchObject({ kind: 'saved', text: '' });
+  });
+
   it('a new recording clears the previous text', () => {
     let m = run([mode('notes'), { type: 'state', phase: 'recording', at: 1 }, { type: 'result', destination: 'notes', text: '旧的', at: 2 }]);
     m = run([{ type: 'state', phase: 'idle', at: 3 }, { type: 'state', phase: 'recording', at: 4 }], m);

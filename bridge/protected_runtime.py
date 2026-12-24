@@ -56,9 +56,65 @@ def restrict_dll_search(bundle):
         raise OSError('无法设置管理员核心的运行库目录。')
 
 
+PROCESS_REDIRECTION_TRUST_POLICY = 16   # PROCESS_MITIGATION_POLICY: ProcessRedirectionTrustPolicy
+ENFORCE_REDIRECTION_TRUST = 0x1         # PROCESS_MITIGATION_REDIRECTION_TRUST_POLICY.EnforceRedirectionTrust
+NAME_SURROGATE = 0x20000000             # a reparse tag that points elsewhere: junction, symbolic link
+
+
+class LinkedDataFolder(OSError):
+    """The elevated core's data folder holds a junction or a symbolic link: it does not start."""
+
+
+def redirection_guard():
+    """Windows' RedirectionGuard: never follow a junction that a non-administrator made. The elevated
+    core works in the user's own data folder, which any program of theirs may change. With a junction
+    there (to \\RPC Control and its object-manager links), the core's writes and renames would land
+    anywhere, as administrator, without a UAC prompt (0.14.12 had no such guard). True when it is on;
+    False on a Windows without it (before Windows 11 22H2), where assert_plain_folders still stands."""
+    try:
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        set_policy = kernel.SetProcessMitigationPolicy
+    except (OSError, AttributeError):
+        return False
+    set_policy.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t]
+    set_policy.restype = ctypes.c_int
+    policy = ctypes.c_uint32(ENFORCE_REDIRECTION_TRUST)
+    return bool(set_policy(PROCESS_REDIRECTION_TRUST_POLICY, ctypes.byref(policy), ctypes.sizeof(policy)))
+
+
+def _linked(path):
+    """A junction or symbolic link (not a cloud placeholder or another reparse point in place)."""
+    try:
+        return bool(getattr(os.lstat(path), 'st_reparse_tag', 0) & NAME_SURROGATE)
+    except OSError:
+        return False   # not there (yet): created by the core itself
+
+
+def assert_plain_folders(data):
+    """The elevated core's data folder, its runtime folder and what lies directly in them are real
+    files and folders - no junction, no symbolic link. Raises LinkedDataFolder (the core then does
+    not start, and says why) instead of writing through one."""
+    data = Path(data)
+    found = [data, data / 'runtime']
+    for folder in found[:]:
+        try:
+            found += list(folder.iterdir()) if not _linked(folder) else []
+        except OSError:
+            pass
+    for path in found:
+        if _linked(path):
+            raise LinkedDataFolder(
+                f'点声的数据文件夹里有链接（{path}）。为安全起见，管理员核心不会经由链接读写文件，已停止启动。'
+                '请把它换回普通文件夹，或在 设置 → 通用 里关闭“兼容管理员权限窗口”。')
+
+
 def secure_startup():
     if not process_is_elevated():
         return False
+    # First, before any file of the user's is touched. Said on stderr (the agent keeps it in
+    # Temp\agent-core.log): an elevated process's policy cannot be read from outside.
+    guarded = redirection_guard()
+    print('[guard] RedirectionGuard ' + ('on' if guarded else 'unavailable on this Windows'), file=sys.stderr)
     windows = windows_directory()
     if windows is None:
         raise OSError('无法确定 Windows 目录，管理员核心已停止启动。')

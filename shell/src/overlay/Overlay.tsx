@@ -121,6 +121,9 @@ function chipText(model: Model): Omit<ChipCopy, 'fill'> {
     return { icon: <MicOff size={18} strokeWidth={2.2} />, iconKey: 'latch_off', title: chip.title || 'BS-OH085 笔麦已关闭',
       ...splitHint(chip.text, hintWidth), tone: 'var(--lg-muted-orb)' };
   }
+  if (chip.kind === 'saved' && chip.text === 'interrupted') {
+    return { icon: <TriangleAlert size={18} strokeWidth={2.2} />, iconKey: 'saved-part', title: '只保存了一部分', hint: '识别中断，已识别的部分在笔记页', tone: 'var(--warn)' };
+  }
   if (chip.kind === 'saved') return { icon: <DrawCheck />, iconKey: 'saved', title: '已保存', hint: '在笔记页查看、打标签', tone: 'var(--ok)' };
   if (chip.kind === 'drag' || chip.kind === 'drop') {
     const held = chip.kind === 'drag';
@@ -250,12 +253,13 @@ export function Overlay() {
     observer.observe(root, { attributes: true, attributeFilter: ['class'] });
     return () => { observer.disconnect(); renderer.current?.destroy(); renderer.current = null; };
   }, []);
-  // MotionConfig gets an explicit always/never: follow the system setting while running.
+  // MotionConfig gets an explicit always/never, and the glass ink its own light/dark: follow the
+  // system settings while running (跟随系统: Windows switches to dark in the evening).
   useEffect(() => {
-    const query = matchMedia('(prefers-reduced-motion: reduce)');
+    const queries = ['(prefers-reduced-motion: reduce)', '(prefers-color-scheme: dark)'].map((q) => matchMedia(q));
     const follow = () => { if (appearance.current) applyAppearance(appearance.current); };
-    query.addEventListener('change', follow);
-    return () => query.removeEventListener('change', follow);
+    queries.forEach((query) => query.addEventListener('change', follow));
+    return () => queries.forEach((query) => query.removeEventListener('change', follow));
   }, [applyAppearance]);
   const { model, layout, action } = useOverlayModel(applyAppearance);
   const anchor = layout?.anchor ?? 'top-center';
@@ -853,7 +857,7 @@ function NoteView({ model, bodyRef, reduced, listening, onPin, onClose }: {
     : unheard ? '正在收尾 · 还没收到笔的声音'
     : opening ? (model.mic === 'slow' ? '麦克风还在打开 · 没反应就按语音键结束再重来' : '开麦中 · 响提示音后再开口')
     : model.phase === 'processing' ? '马上显示整理好的文字' : model.phase === 'starting' ? '开头的声音已暂存' : '';
-  const footer = model.savedAt ? `已保存于 ${clock(model.savedAt)}`
+  const footer = model.savedAt ? (model.interrupted ? '识别中断 · 只有已识别的部分' : `已保存于 ${clock(model.savedAt)}`)
     : stopped ? '本段没有完成，未保存'
     : unheard ? '正在结束本段'
     : opening ? '麦克风打开后开始计时'
@@ -869,6 +873,7 @@ function NoteView({ model, bodyRef, reduced, listening, onPin, onClose }: {
             <motion.span key={listening ? (model.tail ? 'tail' : 'listen') : model.done ? 'done' : stopped ? 'stopped' : unheard ? 'unheard' : opening ? model.mic! : model.phase} className="flex items-center gap-1.5"
               initial={{ opacity: 0, y: 6, filter: 'blur(3px)' }} animate={{ opacity: 1, y: 0, filter: 'blur(0px)' }} exit={{ opacity: 0, y: -6, filter: 'blur(3px)' }} transition={ROLL}>
               {listening ? <>{model.tail ? '正在收尾…' : <><i className="rec-dot" />正在听</>} <span className="lg-faint"><Elapsed since={model.startedAt} until={model.stoppedAt} /></span></>
+                : model.done && model.interrupted ? <span data-cut-short style={{ color: 'var(--lg-warn)' }} className="flex items-center gap-1"><TriangleAlert size={13} />只保存了一部分</span>
                 : model.done ? <span style={{ color: 'var(--lg-ok)' }} className="flex items-center gap-1"><DrawCheck size={13} />已保存</span>
                   : unheard ? <span className="lg-faint">正在收尾…</span>
                     : opening ? <span className="lg-faint">{model.mic === 'slow' ? '麦克风还在打开' : '开麦中…'}</span>

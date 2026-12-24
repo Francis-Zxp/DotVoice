@@ -116,7 +116,7 @@ describe('connectCore', () => {
     expect(useStore.getState()).toMatchObject({ mode: 'input', liveText: '', state: { phase: 'error', message: '点声核心连接异常，正在重试…' } });
   });
 
-  it('never replays core_ready after receiving a current ready, and retries the failed snapshot', async () => {
+  it('a snapshot that fails after a ready changes nothing: no cached state, no error, no retry', async () => {
     const { connectCore, useStore } = await import('./store');
     const snapshot = deferred<any>();
     let attempts = 0;
@@ -128,12 +128,25 @@ describe('connectCore', () => {
     bus.handler!('ready', snap('recording', { destination: 'notes', live_text: '当前文字' }));
     snapshot.reject(new Error('点声核心响应超时'));
     await done;
+    // 0.14.12: the request went to the core before that one. A running recording read 连接异常 until
+    // the next poll.
     expect(bus.ready).not.toHaveBeenCalled();
-    expect(useStore.getState()).toMatchObject({ coreDown: null, mode: 'notes', liveText: '当前文字',
-      state: { phase: 'error', message: '点声核心连接异常，正在重试…' } });
-    await vi.advanceTimersByTimeAsync(1000);
-    expect(attempts).toBe(2);
+    expect(useStore.getState()).toMatchObject({ coreDown: null, mode: 'notes', liveText: '当前文字', state: { phase: 'recording', message: '' } });
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(attempts).toBe(1);
     expect(useStore.getState()).toMatchObject({ mode: 'notes', liveText: '当前文字', state: { phase: 'recording' } });
+  });
+
+  it('a retry already due is dropped when a ready comes first', async () => {
+    const { connectCore, useStore } = await import('./store');
+    let attempts = 0;
+    bus.call = (method: string) => method === 'snapshot' ? (attempts++, Promise.reject(new Error('点声核心未运行'))) : Promise.resolve(NOTES);
+    await connectCore();
+    expect(useStore.getState().state.phase).toBe('error');
+    bus.handler!('ready', snap('recording'));
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(attempts).toBe(1);
+    expect(useStore.getState()).toMatchObject({ coreStarts: 1, state: { phase: 'recording' } });
   });
 
   it('uses the startup cache once for the first screen but keeps retrying for a current snapshot', async () => {
@@ -236,9 +249,12 @@ describe('connectCore', () => {
       : Promise.resolve(method === 'snapshot' ? snap('idle') : { ...NOTES, items: [note] });
     await connectCore();
     expect(useStore.getState().notes).toEqual([]);
+    // Not "还没有笔记" yet (0.14.9 flashed it for 0.3 s): nobody has answered.
+    expect(useStore.getState().notesLoaded).toBe(false);
     up = true;
     await vi.advanceTimersByTimeAsync(1000);
     expect(useStore.getState().notes).toEqual([note]);
+    expect(useStore.getState().notesLoaded).toBe(true);
     expect(useStore.getState().notices.filter((n) => n.text.includes('未运行'))).toEqual([]);
   });
 
@@ -344,6 +360,64 @@ describe('refreshNotes', () => {
     bus.call = () => Promise.reject('点声核心未运行');
     await useStore.getState().refreshNotes();
     expect(useStore.getState().notices.map((n) => n.text)).toEqual(['笔记列表未能刷新，请重试。']);
+    expect(useStore.getState().notesLoaded).toBe(false);
+  });
+
+  const note = (id: string) => ({ id, created: 1, tags: [], title: id, source: id, text: id });
+
+  it('puts a long library together out of its replies, and shows it once it is complete', async () => {
+    const { useStore } = await import('./store');
+    const second = deferred<any>();
+    const asked: unknown[] = [];
+    bus.call = (_method: string, params?: any) => {
+      asked.push(params?.page ?? null);
+      return !params ? Promise.resolve({ items: [note('a')], tags: ['组会'], warning: '提醒', next: 'x:0' })
+        : params.page === 'x:0' ? second.promise : Promise.resolve({ items: [note('c')] });
+    };
+    useStore.setState({ notes: [note('old'), note('older')] as any, notesLoaded: true });
+    const done = useStore.getState().refreshNotes();
+    for (let i = 0; i < 5; i++) await Promise.resolve();
+    expect(useStore.getState().notes).toHaveLength(2);  // never shrinks to the first reply for a moment
+    second.resolve({ items: [note('b')], next: 'x:1' });
+    await done;
+    expect(asked).toEqual([null, 'x:0', 'x:1']);
+    expect(useStore.getState()).toMatchObject({ tags: ['组会'], notesWarning: '提醒' });
+    expect(useStore.getState().notes.map((n) => n.id)).toEqual(['a', 'b', 'c']);
+  });
+
+  it('starts again when the listing is gone, and gives up with the list as it was', async () => {
+    const { useStore } = await import('./store');
+    let listings = 0;
+    bus.call = (_method: string, params?: any) => Promise.resolve(!params ? { items: [note('a' + ++listings)], next: `${listings}:0` }
+      : params.page === '1:0' ? { items: [], stale: true } : { items: [note('b')] });
+    await useStore.getState().refreshNotes();
+    expect(useStore.getState().notes.map((n) => n.id)).toEqual(['a2', 'b']);
+    bus.call = (_method: string, params?: any) => params ? Promise.reject(new Error('点声核心响应超时')) : Promise.resolve({ items: [note('z')], next: 'q:0' });
+    await useStore.getState().refreshNotes();
+    expect(useStore.getState().notes.map((n) => n.id)).toEqual(['a2', 'b']);
+    expect(useStore.getState().notices.map((n) => n.text)).toContain('点声核心响应超时');
+  });
+
+  it('an empty answer counts as loaded: then the page may say 还没有笔记', async () => {
+    const { useStore } = await import('./store');
+    bus.call = () => Promise.resolve(NOTES);
+    await useStore.getState().refreshNotes();
+    expect(useStore.getState()).toMatchObject({ notes: [], notesLoaded: true });
+  });
+});
+
+describe('saved keys', () => {
+  it('a new key counts as a change even when it looks like the old one', async () => {
+    const { connectCore, useStore } = await import('./store');
+    bus.call = (method: string) => Promise.resolve(method === 'snapshot' ? snap('idle') : NOTES);
+    await connectCore();
+    const masked = { 'dashscope.api_key': { set: true, masked: '••••abcd' } };
+    bus.handler!('secrets', { secrets: masked, revision: 3 });
+    expect(useStore.getState()).toMatchObject({ secrets: masked, secretsRev: 3 });
+    bus.handler!('secrets', { secrets: masked, revision: 4 });
+    expect(useStore.getState().secretsRev).toBe(4);
+    bus.handler!('secrets', {});  // nothing in it: nothing changes
+    expect(useStore.getState()).toMatchObject({ secrets: masked, secretsRev: 4 });
   });
 });
 

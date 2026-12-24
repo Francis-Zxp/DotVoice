@@ -38,6 +38,11 @@ PEN_REPLY_FRESH = 2.0
 # after this long (status() always has the latest).
 VOLTAGE_STEP = 20      # mV
 VOLTAGE_EVERY = 300    # s
+# A down frame while the key is still down is a duplicate - unless its up was lost on the 2.4 GHz link
+# and this is the next press. The voice key sends down and up 20-25 ms apart whatever the press, so
+# four such intervals tell; the other keys stay down while held, and a held one may send its down
+# again: only one that comes after a second of silence is a press of its own.
+VOICE_REPEAT_GAP, KEY_REPEAT_GAP = 0.100, 1.0
 VOICE_KEY = 0x17
 # The firmware tells presses apart: a short press of the voice key sends 0x17; a long one
 # sends 0x0D (its air mouse, motion on MI_03 while held) and no 0x17 at all.
@@ -315,8 +320,7 @@ class PV60Session:
         self.close_reason = None
         self.device = None
         self.handle = None
-        self.last_down = False
-        self.last_keys = {}
+        self.down_at = {}  # latest down frame for each key still awaiting its up
         self.on_key = None  # optional (keycode, down) for non-voice keys
         self.next_ping = None
         self.ticks = 0
@@ -789,16 +793,21 @@ class PV60Session:
                 if key is None:
                     continue
                 code, down = key
+                if down:
+                    now = self.clock()
+                    previous = self.down_at.get(code)
+                    self.down_at[code] = now
+                    if previous is not None:
+                        gap = now - previous
+                        if gap <= (VOICE_REPEAT_GAP if code == VOICE_KEY else KEY_REPEAT_GAP):
+                            continue
+                        self._t("key %02x missing up: new down after %.0f ms" % (code, gap * 1000))
+                elif self.down_at.pop(code, None) is None:
+                    continue
                 if code == VOICE_KEY:
-                    if down != self.last_down:
-                        self.last_down = down
-                        self._voice(down)
-                elif down != self.last_keys.get(code, False):
-                    # Page keys keep their native keyboard path; 0x0D (the voice key's long press,
-                    # the firmware air mouse) is never the voice key. This only observes.
-                    self.last_keys[code] = down
-                    if self.on_key:
-                        self.on_key(code, down)
+                    self._voice(down)
+                elif self.on_key:
+                    self.on_key(code, down)
         except Exception as exc:
             self.error = str(exc)
             self.missing = isinstance(exc, ReceiverMissing)

@@ -1,7 +1,15 @@
-"""Local telemetry and duration counters, never audio or recognized text."""
+"""Local telemetry and duration counters, never audio or recognized text.
+
+One ledger per pen model (the core's `ledgers`). Its totals count every recording made with a pen
+of that model; its running charge cycle belongs to one pen: `pen` below is a receiver's id
+(bridge.instances), None when it is not known. With two pens of one model, the other one's
+recordings and battery reports never enter that cycle."""
 import copy
+import functools
 import json
+import math
 import re
+import threading
 import time
 from pathlib import Path
 
@@ -12,6 +20,21 @@ UNREADABLE = (OSError, ValueError, KeyError, TypeError, AssertionError)
 SAVE_EVERY = 600
 ARMED = ('idle', 'starting', 'recording', 'processing')
 LATENCY_KEY = re.compile(r'[a-z][a-z_]{0,31}')
+COUNTERS = ('observed', 'armed', 'recording', 'sessions')
+SECONDS = ('audio_seconds', 'speech_seconds')  # newer than version 1's first files: may be missing
+
+
+def _counter(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
+
+
+def _locked(method):
+    """The controller, ticker, HID and RPC threads all use a ledger."""
+    @functools.wraps(method)
+    def call(self, *args, **kwargs):
+        with self.lock:
+            return method(self, *args, **kwargs)
+    return call
 
 
 def _read(path):
@@ -24,13 +47,16 @@ def _read(path):
         text = path.read_text(encoding="utf-8")
     saved = json.loads(text)
     assert saved['version'] == 1 and isinstance(saved['cycles'], list)
-    for key in ("observed", "armed", "recording", "sessions"):
-        assert isinstance(saved['totals'][key], (int, float)) and saved['totals'][key] >= 0
+    for key in COUNTERS:
+        assert _counter(saved['totals'][key])
     # Shapes tick(), battery() and the core's usage view rely on (a hand-edited file).
     assert all(isinstance(cycle, dict) for cycle in saved['cycles'])
     active = saved.get('active')
-    assert active is None or (isinstance(active, dict) and all(
-        isinstance(active.get(key), (int, float)) for key in ('started', 'observed', 'armed', 'recording', 'sessions')))
+    assert active is None or (isinstance(active, dict) and all(_counter(active.get(key)) for key in ('started',) + COUNTERS))
+    # Missing in old files, so a damaged one counts as missing too: every recording adds to them.
+    for target in (saved['totals'], active):
+        if target is not None:
+            target.update({key: 0 for key in SECONDS if not _counter(target.get(key))})
     battery = saved.get('battery')
     assert battery is None or (isinstance(battery, dict) and type(battery.get('percent')) is int
                                and isinstance(battery.get('reported_at'), (int, float)))
@@ -70,6 +96,8 @@ def _latency(value):
 class UsageLedger:
     def __init__(self, path, clock=time.time, monotonic=time.monotonic):
         self.path, self.clock, self.monotonic = Path(path), clock, monotonic
+        self.lock = threading.RLock()
+        self.pen = None  # the pen recording now (tick)
         self.data = {"version": 1, "active": None, "cycles": [], "reduced_motion": False,
                      "totals": {"observed": 0, "armed": 0, "recording": 0, "sessions": 0}}
         self.warning = ""
@@ -100,8 +128,8 @@ class UsageLedger:
         self.last_tick = self.monotonic()
         for target in [self.data['totals'], self.data['active']]:
             if target is not None:
-                target.setdefault('audio_seconds', 0)
-                target.setdefault('speech_seconds', 0)
+                for key in SECONDS:
+                    target.setdefault(key, 0)
         self.data.setdefault('recent_sessions', [])
         self.data.setdefault('battery', None)
         self.data.setdefault('battery_samples', [])
@@ -172,69 +200,85 @@ class UsageLedger:
         if battery and (data.get('battery') is None or battery['reported_at'] >= data['battery']['reported_at']):
             data['battery'] = battery
 
-    def tick(self, phase=None, defer=False):
+    def _targets(self, pen=None):
+        """What a recording with this pen counts for: the totals and, when it is that pen's (or
+        nobody knows), the running charge cycle."""
+        active = self.data['active']
+        mine = active is not None and (pen is None or active.get('pen') in (None, pen))
+        return [self.data['totals'], active] if mine else [self.data['totals']]
+
+    @_locked
+    def tick(self, phase=None, defer=False, pen=None):
         """`defer`: a save due because the voice was switched on or off waits for save_pending()
-        (the core plays its cue first)."""
+        (the core plays its cue first). `pen`: the one recording, with a phase."""
         now = self.monotonic()
         delta = max(0, now - self.last_tick)
         self.last_tick = now
         # A suspension/long scheduler gap is unobserved, never counted as use.
         if delta <= 3:
-            for target in [self.data['totals'], self.data['active']]:
-                if target is not None:
-                    target['observed'] += delta
-                    if self.phase in ('idle', 'starting', 'recording', 'processing'):
-                        target['armed'] += delta
-                    if self.phase in ('starting', 'recording'):
-                        target['recording'] += delta
+            for target in self._targets():
+                target['observed'] += delta
+                if self.phase in ARMED:
+                    target['armed'] += delta
+            if self.phase in ('starting', 'recording'):
+                for target in self._targets(self.pen):
+                    target['recording'] += delta
             self.dirty = True
         # Switching the voice on or off is kept at once; the phases within a recording are not
         # (the recording's end is: session()).
         switched = phase is not None and (phase in ARMED) != (self.phase in ARMED)
         if phase is not None:
-            self.phase = phase
+            self.phase, self.pen = phase, pen
         if switched and defer:
             self.pending = True
         elif switched or now - self.last_save >= SAVE_EVERY:
             self.save()
 
+    @_locked
     def save_pending(self):
         """The save a deferred tick() left due, if any."""
         if self.pending:
             self.save()
 
-    def completed(self):
-        for target in [self.data['totals'], self.data['active']]:
-            if target is not None:
-                target['sessions'] += 1
+    @_locked
+    def completed(self, pen=None):
+        for target in self._targets(pen):
+            target['sessions'] += 1
         self.dirty = True
 
-    def audio(self, value):
-        for target in [self.data['totals'], self.data['active']]:
-            if target is not None:
-                for key in ('audio_seconds', 'speech_seconds'):
-                    target[key] = target.get(key, 0) + max(0, float(value.get(key, 0)))
+    @_locked
+    def audio(self, value, pen=None):
+        for target in self._targets(pen):
+            for key in SECONDS:
+                target[key] = target.get(key, 0) + max(0, float(value.get(key, 0)))
         self.dirty = True
 
-    def battery(self, percent):
+    @_locked
+    def battery(self, percent, pen=None):
         if type(percent) is not int or not 0 <= percent <= 100:
             return
         now = self.clock()
         previous = self.data['battery']
+        if previous is not None and pen is not None and previous.get('pen') not in (None, pen):
+            previous = None  # another pen's: no change of this one
         changed = previous is None or previous['percent'] != percent
-        self.data['battery'] = {'percent': percent, 'reported_at': now, 'source': 'baseus_hid'}
+        tag = {} if pen is None else {'pen': pen}
+        self.data['battery'] = {'percent': percent, 'reported_at': now, 'source': 'baseus_hid', **tag}
         if changed:
-            self.data['battery_samples'].append({'percent': percent, 'at': now})
+            self.data['battery_samples'].append({'percent': percent, 'at': now, **tag})
             self.data['battery_samples'] = self.data['battery_samples'][-500:]
         active = self.data['active']
+        other = active is not None and pen is not None and active.get('pen') not in (None, pen)
         # A reported 100 starts observation automatically; repeated 100s do not
         # reset it. A rise is recorded, but is not a claimed charging flag.
-        if percent == 100 and (active is None or active.get('source') != 'baseus_hid' or
+        if percent == 100 and (active is None or other or active.get('source') != 'baseus_hid' or
                                (previous and previous['percent'] <= 95)):
-            self.full()
+            self.full(pen)
             self.data['active'].update(source='baseus_hid', start_percent=100, min_percent=100)
-            active = self.data['active']
-        if active and active.get('source') == 'baseus_hid':
+            active, other = self.data['active'], False
+        if active and not other and active.get('source') == 'baseus_hid':
+            if pen is not None:
+                active.setdefault('pen', pen)  # begun by a version that did not note the pen
             active['min_percent'] = min(active.get('min_percent', percent), percent)
             active['last_percent'] = percent
             if percent <= 10:
@@ -247,8 +291,11 @@ class UsageLedger:
         if changed:
             self.save()
 
-    def session(self, value):
+    @_locked
+    def session(self, value, pen=None):
         record = {key: value.get(key) for key in ('audio_seconds', 'speech_seconds', 'ended', 'outcome')}
+        if pen is not None:
+            record['pen'] = pen
         latency = _latency(value.get('latency'))
         if latency:
             record['latency'] = latency  # where the time went: the voice page and status.json show it
@@ -257,17 +304,21 @@ class UsageLedger:
         self.dirty = True
         self.save()
 
-    def full(self):
+    @_locked
+    def full(self, pen=None):
         self.tick()
         active = self.data['active']
         if active:
             active.update(ended=self.clock(), complete=False)
             self.data['cycles'].append(active)
         self.data['active'] = dict(started=self.clock(), observed=0, armed=0, recording=0, sessions=0)
+        if pen is not None:
+            self.data['active']['pen'] = pen
         self.data['cycles'] = self.data['cycles'][-20:]
         self.dirty = True
         self.save()
 
+    @_locked
     def low(self):
         self.tick()
         if not self.data['active']:
@@ -280,17 +331,24 @@ class UsageLedger:
         self.dirty = True
         self.save()
 
+    @_locked
     def motion(self, reduced):
         self.data['reduced_motion'] = bool(reduced)
         self.dirty = True
         self.save()
 
+    @_locked
+    def recent_sessions(self):
+        return copy.deepcopy(self.data['recent_sessions'])
+
+    @_locked
     def snapshot(self):
         result = copy.deepcopy(self.data)
         result['warning'] = self.warning
         result['now'] = self.clock()
         return result
 
+    @_locked
     def save(self):
         if not self.dirty:
             self.pending = False

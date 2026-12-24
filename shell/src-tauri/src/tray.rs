@@ -90,6 +90,7 @@ pub fn phase_label(phase: &str) -> &'static str {
         "recording" => "正在听",
         "processing" => "识别中",
         "error" => "连接异常",
+        "waiting" => "等待插入翻页笔",
         "core_down" => "核心未运行",
         "quitting" => "正在退出",
         _ => "已暂停",
@@ -142,6 +143,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
             }
         })
         .on_tray_icon_event(|tray, event| match event {
+            TrayIconEvent::Enter { .. } => crate::rest::soon(tray.app_handle(), "main"),
             TrayIconEvent::DoubleClick { button: MouseButton::Left, .. } => crate::show_main(tray.app_handle()),
             TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } => {}
             _ => {}
@@ -232,6 +234,8 @@ mod tests {
             assert_eq!(light(phase), "green", "{phase}");
         }
         assert_eq!(light("disconnected"), "grey", "paused was red before 0.12");
+        assert_eq!(light("waiting"), "grey", "no pen plugged in is no error");
+        assert_eq!(phase_label("waiting"), "等待插入翻页笔");
         assert_eq!(light("error"), "red");
         assert_eq!(light("core_down"), "red", "the core exited or could not start");
         assert_eq!(tone(led(icon(Live::Exited))), "white", "before the first report, and while quitting");

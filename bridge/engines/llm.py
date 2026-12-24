@@ -188,8 +188,13 @@ def clean_output(content, source):
     if label and not source.lstrip().startswith(label.group(1)):   # the speaker's own "结果：" stays
         text = text[label.end():]
     for left, right in (('"', '"'), ('“', '”'), ('「', '」'), ("'", "'")):
-        if len(text) >= 2 and text.startswith(left) and text.endswith(right) and not source.startswith(left):
-            text = text[1:-1].strip()
+        inner = text[1:-1]
+        # Only quotes around the whole answer: “A”和“B” is two quotations, kept as they are. The
+        # apostrophe of I'm or users' is no quote.
+        marks = re.sub(r"(?<=[A-Za-z])'(?=[A-Za-z])|(?<=[A-Za-z]s)'(?= )", '', inner) if left == "'" else inner
+        if (len(text) >= 2 and text.startswith(left) and text.endswith(right) and not source.startswith(left)
+                and left not in marks and right not in marks):
+            text = inner.strip()
             break
     return text
 

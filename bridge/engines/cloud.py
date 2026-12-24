@@ -19,12 +19,18 @@ not OpenLess; the class also sets partial_source = 'cloud') and "engine": "volc"
   {"kind": "polishing"}                         only when a polish style is set
   {"kind": "notice", "message"}                 polish failed or was not configured
   {"type": "result", "text": <final text>, "raw"?: <transcript before polish>,
-   "not_typed"?: "elevated" | "partial" | "refused"}
-                                                the text did not (fully) reach the window: an
-                                                administrator window dropped the keystrokes,
-                                                Windows refused the rest after some went in, or
-                                                refused them all (lock screen, UAC prompt). The
-                                                text is kept (the core copies it to the clipboard)
+   "not_typed"?: "elevated" | "partial" | "refused" | "moved" | "switched" | "own" | "interrupted",
+   "interrupted"?: <Chinese>}
+                                                not_typed: the text did not (fully) reach the
+                                                window. An administrator window dropped the
+                                                keystrokes; Windows refused the rest after some
+                                                went in, or all of them (lock screen, UAC prompt);
+                                                another window came to the front before or while
+                                                it was typed. The text is kept (the core copies
+                                                it to the clipboard).
+                                                interrupted: the recognition broke off, and why.
+                                                The text is what was heard by then: kept as a
+                                                note, or - dictation - not typed but kept
   {"kind": "error", "message": <Chinese>}         this recording only: session_error() says True
 """
 from collections import deque
@@ -33,7 +39,7 @@ import time
 
 from ..backend import VoiceBackend
 from ..elevation import ElevatedTarget
-from ..fast_insert import PartlyTyped, type_text
+from ..fast_insert import PartlyTyped, Stopped, type_text, type_while
 from .llm import PolishError, Polisher
 
 # Names under which bridge.secrets keeps the keys (values never live in prefs).
@@ -69,27 +75,42 @@ class _CallablePolish:
 class _Job:
     """One recording: the recogniser's session, then polish + insertion on a worker thread."""
 
-    def __init__(self, backend, insert):
-        self.backend, self.insert = backend, insert
+    def __init__(self, backend, insert, keep_heard=False):
+        self.backend, self.insert, self.keep_heard = backend, insert, keep_heard
         self.engine = backend.engine
         self.cancelled = threading.Event()
         self.finished = False      # a terminal event (result / error) was queued
         self.transcribed = False
         self.stopped_at = None
+        self.window = None         # where the text belongs: the window in front when the user ended it (None: unknown)
+        self.passing = None        # DotVoice's own window, when its 说完了 button ended it: never typed there
+        self.marked = False        # ...both have been looked up
+        self.heard = ''            # the newest live text: what is kept should the recognition break off
         self.session = backend.asr.session(self._on_asr)
 
     def cancel(self):
         self.cancelled.set()
         self.session.cancel()
 
+    def _event(self, event):
+        return {**event, 'source': 'cloud', 'engine': self.engine}
+
     def _push(self, event, terminal=False):
-        self.backend._push(self, {**event, 'source': 'cloud', 'engine': self.engine}, terminal)
+        self.backend._push(self, self._event(event), terminal)
 
     def _on_asr(self, event):   # recogniser thread
         if self.cancelled.is_set():
             return
         if event.get('type') == 'partial':
-            self._push({'type': 'partial', 'text': event.get('text') or '', 'offset': 0, 'final': False})
+            # Under one lock with _fail: what it keeps is always the newest text that was shown.
+            with self.backend.events_lock:
+                if self.cancelled.is_set() or self.finished or self.transcribed:
+                    return
+                # Exactly what is shown, also when the engine took it back: Bailian revises a sentence
+                # to nothing. (Kept until 0.14.12, the withdrawn words were saved with a broken-off note.)
+                self.heard = event.get('text') or ''
+                self.backend.events.append((self, self._event({
+                    'type': 'partial', 'text': self.heard, 'offset': 0, 'final': False})))
         elif event.get('type') == 'final':
             # A final already dispatched by the ASR can reach here after the watchdog
             # cancelled its session. Claim it against that terminal decision before typing.
@@ -100,7 +121,27 @@ class _Job:
             threading.Thread(target=self._finish, args=(event.get('text') or '',),
                              name='cloud-finish', daemon=True).start()
         elif event.get('kind') == 'error':
-            self._push({'kind': 'error', 'message': event.get('message') or '语音识别失败'}, terminal=True)
+            self._fail(event.get('message') or '语音识别失败')
+
+    def _fail(self, message):
+        """The recognition broke off (an error, or the watchdog). What was already heard is kept -
+        a long note cut by the network is not lost; dictation types nothing, as the text may be
+        incomplete, but keeps it the way text that did not reach its window is kept. Whoever saves
+        it says so: here nothing is saved yet. Decided under the lock a final claims its ending
+        with: False when a final (or a cancel) came first and this recording has its ending."""
+        with self.backend.events_lock:
+            if self.cancelled.is_set() or self.finished or self.transcribed:
+                return False
+            self.finished = self.transcribed = True
+            heard = self.heard.strip() if self.keep_heard else ''
+            if heard:
+                event = {'type': 'result', 'text': heard, 'interrupted': message}
+                if self.insert:
+                    event['not_typed'] = 'interrupted'
+            else:
+                event = {'kind': 'error', 'message': message}
+            self.backend.events.append((self, self._event(event)))
+        return True
 
     def _notice(self, message):
         self._push({'kind': 'notice', 'message': message})
@@ -143,20 +184,41 @@ class _Job:
             with backend.insert_lock:
                 if self.cancelled.is_set():
                     return
-                try:
-                    backend.inserter(text)
-                except ElevatedTarget:
-                    not_typed = 'elevated'  # said once with the result, never lost
-                except PartlyTyped:
-                    not_typed = 'partial'
-                except Exception:   # plain OSError (lock screen, UAC prompt) or a typer bug
-                    not_typed = 'refused'
+                not_typed = self._type(text)
         result = {'type': 'result', 'text': text}
         if text != raw:
             result['raw'] = raw
         if not_typed:
             result['not_typed'] = not_typed
         self._push(result, terminal=True)
+
+    def _type(self, text):
+        """insert_lock held: type the text where the user ended the recording, batch by batch and
+        only while that window is in front and nobody cancelled. Why it did not (all) go in, or None."""
+        backend = self.backend
+        window = self.window or backend._window()   # not known then: still never two windows
+        own = []
+
+        def keep():
+            # Never into DotVoice's own window, whatever ended the recording: a pen's stop key
+            # pressed there (0.14.12 guarded only the 说完了 button) left the target unknown, and the
+            # text went into whatever field of DotVoice had the focus - the API key one included.
+            if backend._own():
+                own.append(True)
+                return False
+            now = backend._window()
+            return not (self.cancelled.is_set() or (now and (now == self.passing or (window and now != window))))
+        try:
+            type_while(backend.inserter, text, keep)
+        except ElevatedTarget:
+            return 'elevated'  # said once with the result, never lost
+        except Stopped as stopped:
+            return 'switched' if stopped.typed else 'own' if own else 'moved'
+        except PartlyTyped:
+            return 'partial'
+        except Exception:   # plain OSError (lock screen, UAC prompt) or a typer bug
+            return 'refused'
+        return None
 
 
 class CloudBackend(VoiceBackend):
@@ -167,8 +229,17 @@ class CloudBackend(VoiceBackend):
     partial_source = 'cloud'   # Controller._partial_source: live text from a built-in engine
 
     def __init__(self, asr, polish=None, inserter=type_text, corrector=None, asr_watchdog=ASR_WATCHDOG,
-                 asr_cap=ASR_CAP):
+                 asr_cap=ASR_CAP, foreground=None, target=None, own=None):
         self.asr = asr
+        # () -> the foreground window now; given (create_backend does), the text is typed only into
+        # the window in front when the user ended the recording: they may press first and click the
+        # text box then, but text that comes seconds later never goes to another window. None: no
+        # such check. `target`: the window that counts as theirs at that moment (default: foreground).
+        # `own`: () -> True while one of DotVoice's own windows is in front (never typed into).
+        self.foreground = foreground
+        self.target = target or foreground
+        self.own = own
+        self.keep_heard = False   # set per recording by the controller (not for a test)
         if polish is not None and not hasattr(polish, 'polish') and callable(polish):
             polish = _CallablePolish(polish)
         self.polish = polish
@@ -205,7 +276,7 @@ class CloudBackend(VoiceBackend):
         old, self.job = self.job, None
         if old is not None:
             old.cancel()   # a stale session (should not happen): the new press wins
-        job = _Job(self, self.insert_text)
+        job = _Job(self, self.insert_text, self.keep_heard)
         self.job = job
         job.session.start()
 
@@ -215,7 +286,24 @@ class CloudBackend(VoiceBackend):
             raise RuntimeError('没有已确认的录音会话')
         job.session.feed(pcm)
 
+    def front(self):
+        """Any thread: the window a recording ended now belongs to (None: unknown)."""
+        return self._window(self.target)
+
+    def stopping(self, *window, button=False):
+        """The user ended the recording (stop() follows once its last audio is in): its text belongs
+        to the window in front - `window`, as front() said at the press, else now. `button`: ended in
+        DotVoice's own window, which is only on the way back to the text box: typed wherever the
+        cursor is when the text comes, but not there, where nothing would take it."""
+        job = self.job
+        if job is not None and not job.marked:
+            job.marked = True
+            job.window = window[0] if window else self.front()
+            if button and job.window is None:
+                job.passing = self._window()
+
     def stop(self):
+        self.stopping()
         job = self.job
         if job is not None and job.stopped_at is None:
             job.stopped_at = time.monotonic()
@@ -242,6 +330,31 @@ class CloudBackend(VoiceBackend):
         job, self.job = self.job, None
         if job is not None:
             job.cancel()
+
+    def revoke(self):
+        """The user cancelled: nothing of this recording may be typed from now on, even before the
+        controller's thread gets to cancel() (any thread; the job is left for cancel())."""
+        job = self.job
+        if job is not None:
+            job.cancelled.set()
+
+    def _window(self, probe=None):
+        probe = probe or self.foreground
+        if probe is None:
+            return None
+        try:
+            return probe() or None
+        except Exception:
+            return None   # unknown: typed as before
+
+    def _own(self):
+        """One of DotVoice's own windows is in front (False when that cannot be told)."""
+        if self.own is None:
+            return False
+        try:
+            return bool(self.own())
+        except Exception:
+            return False
 
     def close(self):
         self.cancel()
@@ -275,18 +388,16 @@ class CloudBackend(VoiceBackend):
             message = f'网络太慢，{self.label}在 {cap:g} 秒内没能完成识别，本段已取消'
         else:
             return   # connected: still sending a backlog, or the session's own final_timeout runs
-        with self.events_lock:
-            if job.cancelled.is_set() or job.finished or job.transcribed:
-                return
-            job.finished = True
-            self.events.append((job, {'kind': 'error', 'message': message,
-                                     'source': 'cloud', 'engine': job.engine}))
-        job.session.cancel()
+        if job._fail(message):
+            job.session.cancel()
 
 
-def create_backend(settings, secret=None, inserter=type_text, corrector=None):
+def create_backend(settings, secret=None, inserter=type_text, corrector=None, foreground=None, target=None,
+                   own=None):
     """Build a CloudBackend from plain settings (never keys); keys are read from bridge.secrets
     (or `secret(name)`) each time a recording starts, so changing a key needs no rebuild.
+    foreground, target: () -> the foreground window, to type only where the recording was ended;
+    own: () -> True while DotVoice's own window is in front (never typed into).
 
     settings = {
       'engine': 'volc' | 'dashscope',
@@ -327,4 +438,5 @@ def create_backend(settings, secret=None, inserter=type_text, corrector=None):
     if style != 'raw':
         polisher = Polisher(conf.get('base_url') or '', lambda: secret(SECRET_LLM_API_KEY), conf.get('model') or '',
                             style=style, prompt=conf.get('prompt') or '')
-    return CloudBackend(asr, polisher, inserter=inserter, corrector=corrector)
+    return CloudBackend(asr, polisher, inserter=inserter, corrector=corrector, foreground=foreground, target=target,
+                        own=own)

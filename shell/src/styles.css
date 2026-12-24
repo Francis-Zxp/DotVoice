@@ -392,10 +392,10 @@ html.preview:not(.overlay)[data-theme="glass"] body {
 :root.overlay .capsule.gl > .lg-tint-mode, :root.overlay .capsule.gl > .lg-gloss,
 :root.overlay .capsule.gl > .lg-rim, :root.overlay .capsule.gl > .lg-spec { display: none; }
 :root.overlay .capsule[data-ink="dark"] {
-  color: #181a21; --lg-faint: #343946; --lg-ok: #343946; --lg-muted-orb: #343946;
+  color: #181a21; --lg-faint: #343946; --lg-ok: #343946; --lg-warn: #343946; --lg-muted-orb: #343946;
 }
 :root.overlay .capsule[data-ink="light"] {
-  color: #fff; --lg-faint: #eef0f7; --lg-ok: #eef0f7; --lg-muted-orb: #596275;
+  color: #fff; --lg-faint: #eef0f7; --lg-ok: #eef0f7; --lg-warn: #eef0f7; --lg-muted-orb: #596275;
 }
 :root.overlay .capsule[data-ink] .lg-tag { color: var(--lg-faint); }
 :root.overlay .capsule[data-ink] .lg-chip { color: var(--lg-faint); }
@@ -415,11 +415,11 @@ html.preview:not(.overlay)[data-theme="glass"] body {
   --ty: calc((var(--by, 0) + var(--pad-y, 0)) * -1px);
 }
 :root.overlay.lg-solid .capsule {
-  background: var(--lg-tint-solid); color: #fff; --lg-faint: #eef0f7; --lg-ok: #eef0f7;
+  background: var(--lg-tint-solid); color: #fff; --lg-faint: #eef0f7; --lg-ok: #eef0f7; --lg-warn: #eef0f7;
   backdrop-filter: blur(24px) saturate(1.1);
 }
 /* glass-light's solid tint is pale: dark ink, as on a white desktop (0.14.1 kept white, 1.1:1). */
-:root.overlay.lg-solid[data-theme="glass-light"] .capsule { color: #181a21; --lg-faint: #343946; --lg-ok: #343946; --lg-muted-orb: #343946; }
+:root.overlay.lg-solid[data-theme="glass-light"] .capsule { color: #181a21; --lg-faint: #343946; --lg-ok: #343946; --lg-warn: #343946; --lg-muted-orb: #343946; }
 :root.overlay.lg-solid .capsule > .lg-glass, :root.overlay.lg-solid .capsule > .lg-tint,
 :root.overlay.lg-solid .capsule > .lg-tint-mode, :root.overlay.lg-solid .capsule > .lg-gloss,
 :root.overlay.lg-solid .capsule > .lg-spec, :root.overlay.lg-solid .capsule > .lg-glow,
@@ -429,7 +429,7 @@ html.preview:not(.overlay)[data-theme="glass"] body {
 }
 @media (forced-colors: active) {
   :root.overlay[data-theme^="glass"] .capsule {
-    background: Canvas; color: CanvasText; --lg-faint: CanvasText; --lg-ok: CanvasText;
+    background: Canvas; color: CanvasText; --lg-faint: CanvasText; --lg-ok: CanvasText; --lg-warn: CanvasText;
     backdrop-filter: none; box-shadow: inset 0 0 0 1px CanvasText;
   }
 }
@@ -1267,6 +1267,7 @@ html.preview:not(.overlay)[data-theme="glass"] body {
   .capsule {
     --lg-faint: rgb(28 28 31 / .56);
     --lg-ok: #1f9a52;
+    --lg-warn: var(--warn-text);
     --lg-muted-orb: #9b9ba8;
     --tint: rgb(255 255 255 / clamp(.3, calc(.34 + (.62 - var(--bg-l, .62)) * .7 + var(--bg-busy, .3) * .42), .76));
     --sh: calc(.16 + var(--bg-busy, .35) * .24);
@@ -1324,7 +1325,7 @@ html.preview:not(.overlay)[data-theme="glass"] body {
   }
   html.overlay[data-theme="dark"] .capsule.view-note, html.overlay[data-theme="glass"] .capsule.view-note { --tint: rgb(20 20 26 / clamp(.5, calc(.52 + (var(--bg-l, .3) - .3) * .7 + var(--bg-busy, .3) * .4), .88)); }
   /* Listening note: tinted glass in the mode colour (white type). */
-  html.overlay .capsule.tinted { --lg-faint: rgb(255 255 255 / .8); --lg-ok: #fff; --spec-base: rgb(255 255 255 / .3); color: #fff; }
+  html.overlay .capsule.tinted { --lg-faint: rgb(255 255 255 / .8); --lg-ok: #fff; --lg-warn: #fff; --spec-base: rgb(255 255 255 / .3); color: #fff; }
 
   .capsule .lg-glass, .capsule .lg-tint, .capsule .lg-tint-mode, .capsule .lg-gloss, .capsule .lg-glow,
   .capsule .lg-light, .capsule .lg-rim, .capsule .lg-spec { position: absolute; pointer-events: none; }

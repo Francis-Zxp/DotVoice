@@ -5,7 +5,7 @@ $tokens = $null
 $parseErrors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($file, [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
-foreach ($name in @('Get-Arguments', 'Get-Role')) {
+foreach ($name in @('Get-Arguments', 'Get-Role', 'Get-ReceiverVersion', 'Test-Downgrade')) {
     $function = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
     if (-not $function) { throw "Missing function: $name" }
     . ([scriptblock]::Create($function.Extent.Text))
@@ -32,4 +32,15 @@ $rejected = $false
 try { Assert-Role 'C:\other\python.exe' ('"{0}" -u "{1}"' -f $pythonPath, $receiverPath) $null }
 catch { $rejected = $true }
 if (-not $rejected) { throw 'Unrecognized interpreter was not rejected.' }
-Write-Output 'Installer parses; 7 offline process-identity cases passed. No processes or installed files were changed.'
+# 0.14.12: the package carries receiver 4.0.8; applied over an installed 4.4.3 it took the newer one away.
+$sample = Join-Path ([IO.Path]::GetTempPath()) ('dotvoice-receiver-' + [Guid]::NewGuid().ToString('N') + '.py')
+try {
+    [IO.File]::WriteAllText($sample, "import os`nVERSION = `"4.4.3`"`n")
+    $installed = Get-ReceiverVersion $sample
+    $candidate = Get-ReceiverVersion (Join-Path (Split-Path -Parent $PSScriptRoot) 'integrations\tidepool\receiver\tidepool_receiver.py')
+    if ("$installed" -ne '4.4.3' -or !$candidate) { throw "Receiver versions were not read: '$installed', '$candidate'." }
+    if (!(Test-Downgrade $installed $candidate) -or (Test-Downgrade $candidate $installed) -or (Test-Downgrade $candidate $candidate)) { throw 'A downgrade was not recognised as one.' }
+    [IO.File]::WriteAllText($sample, "print('no version')`n")
+    if ((Get-ReceiverVersion $sample) -or (Test-Downgrade $null $candidate)) { throw 'A receiver from before the version line cannot be updated any more.' }
+} finally { Remove-Item -LiteralPath $sample -ErrorAction SilentlyContinue }
+Write-Output 'Installer parses; 7 offline process-identity and 4 version cases passed. No processes or installed files were changed.'

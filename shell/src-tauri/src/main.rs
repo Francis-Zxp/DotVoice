@@ -10,6 +10,7 @@ mod elevation;
 mod magnifier;
 mod overlay;
 mod protected;
+mod rest;
 mod shortcut;
 mod smoke;
 mod stage;
@@ -37,6 +38,12 @@ fn start_hidden() -> bool {
     })
 }
 
+/// A start into the tray: its window, which nobody sees, must not take the keyboard from the one in
+/// use (a web view asks for it as it is made). Opened later, it gets the keyboard as always.
+fn ask_no_focus(config: &mut tauri::Config) {
+    for window in &mut config.app.windows { window.focus = false; }
+}
+
 /// A normal start: the page load has shown the main window once (after that, a hidden
 /// window means the user put it in the tray).
 static PAGE_SHOWN: AtomicBool = AtomicBool::new(false);
@@ -51,16 +58,19 @@ fn first_page_load(label: &str, finished: bool, hidden: bool, shown: &AtomicBool
 }
 
 pub fn show_main<R: Runtime>(app: &AppHandle<R>) {
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
-    }
-    // A second start can arrive while setup still builds the windows, before the core is
-    // managed (it starts visible anyway).
-    if let Some(core) = app.try_state::<Arc<CoreClient<R>>>() {
-        core.notify("set_visible", json!({ "visible": true }));
-    }
+    let handle = app.clone();
+    rest::drawn_first(app, "main", move || {
+        if let Some(window) = handle.get_webview_window("main") {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+        // A second start can arrive while setup still builds the windows, before the core is
+        // managed (it starts visible anyway).
+        if let Some(core) = handle.try_state::<Arc<CoreClient<R>>>() {
+            core.notify("set_visible", json!({ "visible": true }));
+        }
+    });
 }
 
 /// A relauncher already waits to start DotVoice again once this instance is gone.
@@ -223,6 +233,12 @@ fn apply_hotkeys(app: &AppHandle, prefs: &Value) {
     }
 }
 
+/// The phase the tray and the live shortcuts show: the core's own, or "waiting" - the voice is on and
+/// waits for a pen's receiver to be plugged in (nothing is wrong, and it is not paused either).
+fn shown_phase(state: &Value) -> &str {
+    if state["waiting"] == "pen" { "waiting" } else { state["phase"].as_str().unwrap_or("disconnected") }
+}
+
 /// Core events that the shell itself acts on (tray, hotkeys, overlay position).
 fn on_core_event(app: &AppHandle, event: &str, data: &Value) {
     match event {
@@ -231,13 +247,14 @@ fn on_core_event(app: &AppHandle, event: &str, data: &Value) {
         }
         "ready" => {
             reconcile_elevation(app, data["prefs"]["general"]["run_elevated"].as_bool());
-            let phase = data["state"]["phase"].as_str().unwrap_or("disconnected");
+            let phase = shown_phase(&data["state"]);
             shortcut::apply_prefs(app, &data["prefs"]);
             if let Some(zoom) = data["prefs"]["present"]["zoom"].as_f64() {
                 magnifier::set_zoom(zoom);
             }
             tray::update_phase(app, phase, data["armed"].as_bool().unwrap_or(false));
             tray::update_mode(app, data["destination"].as_str().unwrap_or("input"));
+            rest::keep(app, "stage", data["destination"] == "present");
             tray::set_core_available(app, true);
             tray::set_elevation_failed(app, data["prefs"]["general"]["run_elevated"] == true && !core_client::agent_status().0);
             apply_hotkeys_on_main(app, &data["prefs"]);
@@ -253,12 +270,12 @@ fn on_core_event(app: &AppHandle, event: &str, data: &Value) {
             }
         }
         "state" => {
-            let phase = data["phase"].as_str().unwrap_or("disconnected");
-            tray::update_phase(app, phase, data["armed"].as_bool().unwrap_or(false));
+            tray::update_phase(app, shown_phase(data), data["armed"].as_bool().unwrap_or(false));
         }
         "mode" => {
             if let Some(value) = data["value"].as_str() {
                 tray::update_mode(app, value);
+                rest::keep(app, "stage", value == "present");
                 if value != "present" {
                     app.state::<Magnifier>().stop();
                     stage::hide(app);
@@ -301,6 +318,11 @@ fn on_core_event(app: &AppHandle, event: &str, data: &Value) {
         "prefs" => {
             if data["general"]["run_elevated"] == true && !ELEVATION_CHECKED.load(Ordering::SeqCst) {
                 reconcile_elevation(app, Some(true));
+            }
+            // The tray's "（管理员核心未连接）" follows the setting too, as on "ready": switched off, a new
+            // core's ready snapshot still said on, and the warning stayed (until 0.14.12).
+            if data["general"]["run_elevated"].is_boolean() {
+                tray::set_elevation_failed(app, data["general"]["run_elevated"] == true && !core_client::agent_status().0);
             }
             if let Some(zoom) = data["present"]["zoom"].as_f64() {
                 magnifier::set_zoom(zoom);
@@ -419,6 +441,12 @@ fn stage_idle(app: AppHandle) {
     stage::hide_if_idle(&app);
 }
 
+/// A page awake again has drawn what is true now (lib/rest.ts).
+#[tauri::command]
+fn view_drawn(window: tauri::WebviewWindow, views: tauri::State<rest::Views>) {
+    views.drawn(window.label());
+}
+
 #[tauri::command]
 fn show_main_window(app: AppHandle) {
     show_main(&app);
@@ -428,6 +456,7 @@ fn show_main_window(app: AppHandle) {
 fn hide_main_window(app: AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.hide();
+        rest::later(&app, "main");
     }
     if let Some(core) = app.try_state::<Arc<CoreClient>>() {
         core.notify("set_visible", json!({ "visible": false }));
@@ -651,7 +680,7 @@ fn main() {
             window.create = false;
         }
     }
-    start_hidden();
+    if start_hidden() { ask_no_focus(context.config_mut()); }
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             if args.iter().any(|arg| arg == "--attach") { on_agent_attach(app); }
@@ -661,6 +690,7 @@ fn main() {
         .manage(OverlayState::default())
         .manage(appearance::AppearanceState::default())
         .manage(StageState::default())
+        .manage(rest::Views::default())
         .manage(Magnifier::default())
         .invoke_handler(tauri::generate_handler![
             core_call,
@@ -678,6 +708,7 @@ fn main() {
             overlay_publish,
             overlay_action,
             stage_idle,
+            view_drawn,
             show_main_window,
             hide_main_window,
             quit_app,
@@ -725,6 +756,11 @@ fn main() {
             if window.label() != "main" {
                 return;
             }
+            // However it came to the front, a window in use is drawn. A hidden one is not in use: as it
+            // is closed, the focus goes in and out of its web view a few times more (measured: 20 ms).
+            if matches!(event, WindowEvent::Focused(true)) && window.is_visible().unwrap_or(true) {
+                rest::wake(window.app_handle(), "main");
+            }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 // Not managed yet while setup still builds the windows.
                 let core = window.app_handle().try_state::<Arc<CoreClient>>();
@@ -732,6 +768,7 @@ fn main() {
                     // Closing keeps DotVoice in the tray with the same armed state.
                     api.prevent_close();
                     let _ = window.hide();
+                    rest::later(window.app_handle(), "main");
                     if let Some(core) = core {
                         core.notify("set_visible", json!({ "visible": false }));
                     }
@@ -746,6 +783,15 @@ fn main() {
                 if ELEVATION_PAGES.load(Ordering::SeqCst) == 3 {
                     let notice = ELEVATION_NOTICE.lock().unwrap().take();
                     if let Some(notice) = notice { elevation_warning(webview.app_handle(), &notice); }
+                }
+            }
+            // Nobody sees these two yet: the presenting window waits for its mode, and after a
+            // logon start the main one waits in the tray.
+            if finished {
+                match webview.label() {
+                    "stage" => rest::later(webview.app_handle(), "stage"),
+                    "main" if start_hidden() && !PAGE_SHOWN.load(Ordering::SeqCst) => rest::later(webview.app_handle(), "main"),
+                    _ => {}
                 }
             }
             if first_page_load(webview.label(), finished, start_hidden(), &PAGE_SHOWN) {
@@ -783,12 +829,21 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        first_page_load, hotkey_problem, on_second_start, second_start, show_main, sync_hotkeys, SecondStart,
+        ask_no_focus, first_page_load, hotkey_problem, on_second_start, second_start, show_main, sync_hotkeys, SecondStart,
     };
     use serde_json::json;
     use std::cell::RefCell;
     use std::sync::atomic::AtomicBool;
     use std::sync::Mutex;
+
+    #[test]
+    fn a_voice_that_waits_for_a_pen_is_neither_an_error_nor_paused() {
+        use super::shown_phase;
+        assert_eq!(shown_phase(&json!({"phase":"disconnected","armed":true,"waiting":"pen"})), "waiting");
+        assert_eq!(shown_phase(&json!({"phase":"disconnected","armed":false})), "disconnected");
+        assert_eq!(shown_phase(&json!({"phase":"error"})), "error");
+        assert_eq!(shown_phase(&json!({})), "disconnected");
+    }
 
     #[test]
     fn old_components_offer_migration_without_promising_an_administrator_interface() {
@@ -928,6 +983,15 @@ mod tests {
         assert!(!first_page_load("main", true, true, &shown), "the logon task starts in the tray");
         assert!(first_page_load("main", true, false, &shown));
         assert!(!first_page_load("main", true, false, &shown), "a reload keeps the window where the user put it");
+    }
+
+    #[test]
+    fn a_start_into_the_tray_asks_for_no_keyboard() {
+        let mut config: tauri::Config = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let asks = |config: &tauri::Config| config.app.windows.iter().filter(|w| w.focus).map(|w| w.label.clone()).collect::<Vec<_>>();
+        assert_eq!(asks(&config), ["main"], "a start with its window open takes it, as always");
+        ask_no_focus(&mut config);
+        assert!(asks(&config).is_empty());
     }
 
     #[test]

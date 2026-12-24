@@ -114,6 +114,7 @@ class SecretStore:
     def __init__(self, path):
         self.path = Path(path)
         self.lock = threading.RLock()
+        self.revision = 0  # changes made here: two keys can look alike when masked
 
     def __repr__(self):
         return f'SecretStore({str(self.path)!r})'
@@ -125,15 +126,18 @@ class SecretStore:
     def _read(self, strict=False):
         """{} when the file is missing or damaged. When it cannot be read (antivirus or backup
         holding it): {} for a lookup; strict (before a write) retries once, then raises, so a
-        save never overwrites the keys it could not read."""
+        save never overwrites the keys it could not read. A damaged file is set aside before a
+        save starts over: its other keys may still be recoverable by hand."""
         for attempt in (0, 1):
             try:
-                data = json.loads(self.path.read_text(encoding='utf-8'))
+                # utf-8-sig: an editor that saved the file with a BOM leaves every key readable.
+                data = json.loads(self.path.read_text(encoding='utf-8-sig'))
                 break
             except FileNotFoundError:
                 return {}
-            except ValueError:   # damaged: it decrypts nothing, a save may start over
-                return {}
+            except ValueError:
+                data = None
+                break
             except OSError:
                 if not strict:
                     return {}
@@ -141,7 +145,16 @@ class SecretStore:
                     raise
                 time.sleep(READ_RETRY)
         items = data.get('items') if isinstance(data, dict) else None
-        return {k: v for k, v in items.items() if isinstance(k, str) and isinstance(v, str)} if isinstance(items, dict) else {}
+        if not isinstance(items, dict) or not all(isinstance(value, str) for value in items.values()):
+            if strict:
+                self._set_aside()  # not JSON, or not this file's shape
+        return {k: v for k, v in items.items() if isinstance(v, str)} if isinstance(items, dict) else {}
+
+    def _set_aside(self):
+        """Keep a damaged secrets.json as secrets.damaged-<time>.json (OSError: the save fails
+        rather than overwrite it)."""
+        stamp = time.strftime('%Y%m%d-%H%M%S')
+        os.replace(self.path, self.path.with_name(f'{self.path.stem}.damaged-{stamp}{self.path.suffix}'))
 
     def _write(self, items):
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -149,9 +162,10 @@ class SecretStore:
         temp.write_text(json.dumps({'version': 1, 'items': items}, indent=1), encoding='utf-8')
         os.replace(temp, self.path)
 
-    def save(self, name, value):
+    def save(self, name, value, only_new=False):
         """Encrypt and store; an empty value deletes. Surrounding whitespace is dropped
-        (keys pasted with a trailing space or newline are a classic failure)."""
+        (keys pasted with a trailing space or newline are a classic failure). only_new: False, and
+        nothing written, when there is a value already (checked under the lock it is written with)."""
         _check_name(name)
         if value is None:
             return self.delete(name)
@@ -165,8 +179,12 @@ class SecretStore:
         blob = protect(value.encode('utf-8'), self._entropy(name))
         with self.lock:
             items = self._read(strict=True)
+            if only_new and items.get(name):
+                return False
             items[name] = base64.b64encode(blob).decode('ascii')
             self._write(items)
+            self.revision += 1
+            return True
 
     def load(self, name):
         """The stored value, or None if missing or not decryptable here (other user / PC, damaged)."""
@@ -186,6 +204,7 @@ class SecretStore:
             items = self._read(strict=True)
             if items.pop(name, None) is not None:
                 self._write(items)
+                self.revision += 1
 
     def masked(self, name):
         return mask(self.load(name))

@@ -7000,7 +7000,7 @@
         }
       ],
       "interpreter_binary_sha256": {
-        "DLLs/pyexpat.pyd": "ba075a29d03e78a56086b5d240dee445549c4da928d590bfad2b6bed711bb8a1"
+        "DLLs/pyexpat.pyd": "25669de981b85ddd80f97e29f132b94f9c420811e50ce0edb516e8301bcd5955"
       },
       "note": "OpenSSL/Expat/zlib versions are reported by the actual build interpreter. libffi/liblzma do not expose a version in this binary; their source notices are retained with explicit provenance, not asserted as identification of the binary version."
     },
@@ -7020,8 +7020,8 @@
         }
       ],
       "interpreter_binary_sha256": {
-        "DLLs/libcrypto-3-x64.dll": "57df468e551cc2579b73bfdf9cec5e80a8e5fdbbfde46ee6344d3fcd446f7e8a",
-        "DLLs/libssl-3-x64.dll": "91579296b970bf1c7c4947e609d84634d41ba3c38c2ada223d4d9b53ae74c4f9"
+        "DLLs/libcrypto-3-x64.dll": "509820107eef42e8d2d9b0e33cb1c7ab63dbf3c02afc2604908db34629a3713e",
+        "DLLs/libssl-3-x64.dll": "2d80a886274986f9fefe39fa582316d3bc0d1565844853c3aabc33ff8a44d685"
       },
       "note": "OpenSSL/Expat/zlib versions are reported by the actual build interpreter. libffi/liblzma do not expose a version in this binary; their source notices are retained with explicit provenance, not asserted as identification of the binary version."
     },
@@ -7041,7 +7041,7 @@
         }
       ],
       "interpreter_binary_sha256": {
-        "DLLs/libffi-8.dll": "adf7d8e3413209755f75a7c69cec9e5eac84a1a6f1c8b60c22cd15e2f1732380"
+        "DLLs/libffi-8.dll": "1a365c63f47ac55a46ca26a2f9729d53a7638a5269b6f4a626a275f5a35c81c8"
       },
       "note": "OpenSSL/Expat/zlib versions are reported by the actual build interpreter. libffi/liblzma do not expose a version in this binary; their source notices are retained with explicit provenance, not asserted as identification of the binary version."
     },
@@ -7067,7 +7067,7 @@
         }
       ],
       "interpreter_binary_sha256": {
-        "DLLs/_lzma.pyd": "e695959ee6df09b7f176e43cb7250e6f52662b9149bfc8920b2e749871f3db1f"
+        "DLLs/_lzma.pyd": "e4f4af06100b8483167b895c93527b011f3951eca566153e31a809e2583accce"
       },
       "note": "OpenSSL/Expat/zlib versions are reported by the actual build interpreter. libffi/liblzma do not expose a version in this binary; their source notices are retained with explicit provenance, not asserted as identification of the binary version."
     },
@@ -7087,7 +7087,7 @@
         }
       ],
       "interpreter_binary_sha256": {
-        "python312.dll": "2b6fffde96cf24a57fca642aaefd5788816ab5ef8624ea63b722cbceb94d49b1"
+        "python312.dll": "2282a411081ddcb1a0ccac97b9bf9cdc1ab2b0d2976a7aeb5b3985096be92597"
       },
       "note": "OpenSSL/Expat/zlib versions are reported by the actual build interpreter. libffi/liblzma do not expose a version in this binary; their source notices are retained with explicit provenance, not asserted as identification of the binary version."
     },

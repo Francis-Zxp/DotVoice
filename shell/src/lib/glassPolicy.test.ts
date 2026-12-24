@@ -78,6 +78,10 @@ describe('live glass policy', () => {
     env.step(10_000);
     env.document.hidden = false; env.document.dispatchEvent(new Event('visibilitychange'));
     env.window.dispatchEvent(new CustomEvent('lg-activity', { detail: 3300 }));
+    env.document.dispatchEvent(new Event('scroll'));
+    expect(env.callbacks.size).toBe(0);   // just awake (lib/rest): slow frames now say nothing about the PC
+    env.step(1000);
+    env.window.dispatchEvent(new CustomEvent('lg-activity', { detail: 3300 }));
     for (let i = 0; i < 195; i++) env.step(16);
     expect(env.classes.has('lg')).toBe(true);
     env.window.dispatchEvent(new CustomEvent('lg-activity', { detail: 500 }));

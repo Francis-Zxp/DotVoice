@@ -129,8 +129,10 @@ fn create(name: &str, sddl: &str) -> Result<File, String> {
             return Err(win_error("无法创建管理员管道安全描述符"));
         }
         let attributes = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd, bInheritHandle: 0 };
-        let pipe = CreateNamedPipeW(wide(name).as_ptr(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 65536, 65536, 1000, &attributes);
+        // Asynchronous (as the client's handle is): the agent waits for a request and writes the
+        // core's output at the same time, without polling (0.14.14).
+        let pipe = CreateNamedPipeW(wide(name).as_ptr(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 65536, 65536, 1000, &attributes);
         let error = GetLastError();
         LocalFree(sd);
         if pipe == INVALID_HANDLE_VALUE { return Err(format!("无法独占管理员管道（Windows 错误 {error}），未启动管理员核心")); }
@@ -139,6 +141,9 @@ fn create(name: &str, sddl: &str) -> Result<File, String> {
 }
 
 pub(crate) struct Server { pub file: File, own: Identity }
+/// accept(): nobody connected in that time.
+pub const NOT_CONNECTED: &str = "等待普通权限界面连接超时";
+
 impl Server {
     pub fn create(own: Identity) -> Result<Self, String> {
         let file = create(&pipe_name(&own), &descriptor("BA", &own.logon))?;
@@ -146,15 +151,7 @@ impl Server {
     }
 
     pub fn accept(&self, timeout: Duration) -> Result<Arc<Peer>, String> {
-        let until = Instant::now() + timeout;
-        loop {
-            let accepted = unsafe { ConnectNamedPipe(self.file.as_raw_handle(), null_mut()) };
-            let error = unsafe { GetLastError() };
-            if accepted != 0 || error == ERROR_PIPE_CONNECTED { break; }
-            if error != ERROR_PIPE_LISTENING && error != ERROR_NO_DATA { return Err(win_error("管理员管道连接失败")); }
-            if Instant::now() >= until { return Err("等待普通权限界面连接超时".into()); }
-            std::thread::sleep(Duration::from_millis(25));
-        }
+        wait_for_client(&self.file, Instant::now() + timeout)?;
         let mut pid = 0;
         if unsafe { GetNamedPipeClientProcessId(self.file.as_raw_handle(), &mut pid) } == 0 { return Err(win_error("无法验证界面进程")); }
         let peer = Peer::open(pid)?;
@@ -167,6 +164,43 @@ impl Server {
         Ok(Arc::new(peer))
     }
 }
+
+/// Waits for a client on the one pipe instance. A client that connected and closed again before it
+/// was accepted (an interface that gave up while the agent still waited for the desktop) leaves the
+/// instance in ERROR_NO_DATA, and until it is disconnected every later client gets ERROR_PIPE_BUSY:
+/// 0.14.12 kept waiting on it, so the interface's retries and `--agent-stop` could not reach the
+/// agent until its wait ran out.
+fn wait_for_client(pipe: &File, until: Instant) -> Result<(), String> {
+    loop {
+        match unsafe { connect_client(pipe, until.saturating_duration_since(Instant::now())) } {
+            0 | ERROR_PIPE_CONNECTED => return Ok(()),
+            // Came and went: free the instance, and listen again.
+            ERROR_NO_DATA | ERROR_BROKEN_PIPE => unsafe { DisconnectNamedPipe(pipe.as_raw_handle()); },
+            ERROR_OPERATION_ABORTED => {}   // nobody in that time
+            error => return Err(format!("管理员管道连接失败（Windows 错误 {error}）")),
+        }
+        if Instant::now() >= until { return Err(NOT_CONNECTED.into()); }
+    }
+}
+
+/// One wait for a client on an asynchronous pipe; the Windows error, 0 when one connected - also one
+/// that did just as the wait was given up.
+unsafe fn connect_client(pipe: &File, timeout: Duration) -> u32 {
+    let event = Handle(CreateEventW(null(), 1, 0, null()));
+    if event.0.is_null() { return GetLastError(); }
+    let mut operation: OVERLAPPED = std::mem::zeroed(); operation.hEvent = event.0;
+    if ConnectNamedPipe(pipe.as_raw_handle(), &mut operation) != 0 { return 0; }
+    let error = GetLastError();
+    if error != ERROR_IO_PENDING { return error; }
+    if WaitForSingleObject(event.0, wait_millis(timeout)) != WAIT_OBJECT_0 {
+        CancelIoEx(pipe.as_raw_handle(), &operation);
+    }
+    // Only once Windows has confirmed the end may `operation` go away (as in transfer).
+    let mut transferred = 0;
+    if GetOverlappedResult(pipe.as_raw_handle(), &operation, &mut transferred, 1) != 0 { 0 } else { GetLastError() }
+}
+
+fn wait_millis(timeout: Duration) -> u32 { timeout.as_millis().min(u32::MAX as u128 - 1) as u32 }
 
 fn same_image(actual: &Path, expected: &Path) -> bool {
     // Both paths come from Windows, never from a pipe request. Canonicalization also rejects
@@ -286,8 +320,8 @@ pub(crate) fn write_frame_with_timeout(file:&mut File,message:&Value,timeout:Dur
 }
 
 /// Pending operations retain their buffer/OVERLAPPED until Windows confirms completion,
-/// including after cancellation. Synchronous server handles use PIPE_NOWAIT; client
-/// handles are asynchronous. Neither direction can block in WriteFile on a full pipe.
+/// including after cancellation. Both ends of the agent's pipe are asynchronous; the core's own
+/// (anonymous) stdin uses PIPE_NOWAIT. Neither direction can block in WriteFile on a full pipe.
 fn transfer(file:&File,bytes:&mut [u8],writing:bool,timeout:Duration)->std::io::Result<usize> {
     unsafe {
         let event=Handle(CreateEventW(null(),1,0,null()));
@@ -299,45 +333,82 @@ fn transfer(file:&File,bytes:&mut [u8],writing:bool,timeout:Duration)->std::io::
         if ok!=0 {return Ok(transferred as usize);}
         let error=GetLastError();
         if error!=ERROR_IO_PENDING {return Err(std::io::Error::from_raw_os_error(error as i32));}
-        if WaitForSingleObject(event.0,timeout.as_millis().min(u32::MAX as u128-1) as u32)!=WAIT_OBJECT_0 {
+        if WaitForSingleObject(event.0,wait_millis(timeout))!=WAIT_OBJECT_0 {
             CancelIoEx(file.as_raw_handle(),&operation);
             // CancelIoEx is a request, not a completion proof. Only after this wait may
-            // the stack buffer and OVERLAPPED go away.
-            GetOverlappedResult(file.as_raw_handle(),&operation,&mut transferred,1);
-            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut,"管理员管道写入超时"));
+            // the stack buffer and OVERLAPPED go away. Finished all the same - the last moment's
+            // bytes: they were taken off (or put on) the pipe and count.
+            if GetOverlappedResult(file.as_raw_handle(),&operation,&mut transferred,1)!=0 {return Ok(transferred as usize);}
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut,if writing {"管理员管道写入超时"} else {"管理员管道读取超时"}));
         }
         if GetOverlappedResult(file.as_raw_handle(),&operation,&mut transferred,0)==0 {return Err(std::io::Error::last_os_error());}
         Ok(transferred as usize)
     }
 }
 
-/// Peek before reading: no blocked OS read can outlive the handshake/accept timeout.
+/// One frame within `timeout`: no blocked OS read can outlive the handshake/accept timeout.
 pub(crate) fn read_frame(file: &mut File, timeout: Duration) -> Result<Value, String> {
     let until = Instant::now() + timeout;
     let mut line = Vec::new();
     loop {
-        if let Some(message) = try_read_frame(file, &mut line)? { return Ok(message); }
+        if let Some(message) = next_frame(file, &mut line, until.saturating_duration_since(Instant::now()))? { return Ok(message); }
         if Instant::now() >= until { return Err("管理员管道响应超时".into()); }
-        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
-/// Poll one frame, retaining partial input across polls and never consuming the next frame.
+/// The next frame, slept for until it comes: the thread wakes with its first byte. None after `quiet`
+/// without one. Up to 0.14.13 both ends looked every 8-20 ms, 120 times a second all day, and a
+/// message waited up to that long; now it is taken at once and an idle DotVoice does nothing.
+pub(crate) fn next_frame(file: &mut File, line: &mut Vec<u8>, quiet: Duration) -> Result<Option<Value>, String> {
+    if let Some(message) = try_read_frame(file, line)? { return Ok(Some(message)); }
+    let mut first = [0u8; 1];
+    match transfer(file, &mut first, false, quiet) {
+        Ok(0) => return Ok(None),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => return Ok(None),
+        Err(error) => return Err(format!("管理员管道已断开：{error}")),
+    }
+    if line.len() >= MAX_LINE && first[0] != b'\n' { return Err("管理员管道帧超过 1 MB".into()); }
+    line.push(first[0]);
+    if first[0] == b'\n' { return complete(line).map(Some); }
+    try_read_frame(file, line)
+}
+
+/// The frame in `line`, its newline read. `line` starts over.
+fn complete(line: &mut Vec<u8>) -> Result<Value, String> {
+    let result = serde_json::from_slice(&line[..line.len() - 1]).map_err(|_| "管理员管道收到无效 JSON".to_string());
+    line.clear();
+    result
+}
+
+/// Poll one frame, retaining partial input across polls and never consuming the next frame. None
+/// only once nothing more waits: a caller sleeps after it, and a long reply (the notes list) taken
+/// 8 KB per sleep needed a second or two.
 pub(crate) fn try_read_frame(file: &mut File, line: &mut Vec<u8>) -> Result<Option<Value>, String> {
     let mut chunk = [0u8;8192];
-    let mut peeked = 0;
-    if unsafe { PeekNamedPipe(file.as_raw_handle(),chunk.as_mut_ptr().cast(),chunk.len() as u32,&mut peeked,null_mut(),null_mut()) } == 0 {return Err(win_error("管理员管道已断开"));}
-    if peeked == 0 {return Ok(None);}
-    let newline=chunk[..peeked as usize].iter().position(|byte|*byte==b'\n');
-    let count=newline.map(|at|at+1).unwrap_or(peeked as usize);
-    if line.len()+count-newline.is_some() as usize>MAX_LINE {return Err("管理员管道帧超过 1 MB".into());}
-    let read=transfer(file,&mut chunk[..count],false,Duration::from_secs(1)).map_err(|e|e.to_string())?;
-    if read!=count {return Err("管理员管道读取不完整".into());}
-    line.extend_from_slice(&chunk[..count]);
-    if newline.is_some() {
-        let result=serde_json::from_slice(&line[..line.len()-1]).map_err(|_|"管理员管道收到无效 JSON".to_string());
-        line.clear();result.map(Some)
-    } else {Ok(None)}
+    loop {
+        let mut peeked = 0;
+        if unsafe { PeekNamedPipe(file.as_raw_handle(),chunk.as_mut_ptr().cast(),chunk.len() as u32,&mut peeked,null_mut(),null_mut()) } == 0 {return Err(win_error("管理员管道已断开"));}
+        if peeked == 0 {return Ok(None);}
+        let newline=chunk[..peeked as usize].iter().position(|byte|*byte==b'\n');
+        let count=newline.map(|at|at+1).unwrap_or(peeked as usize);
+        if line.len()+count-newline.is_some() as usize>MAX_LINE {return Err("管理员管道帧超过 1 MB".into());}
+        let read=transfer(file,&mut chunk[..count],false,Duration::from_secs(1)).map_err(|e|e.to_string())?;
+        if read!=count {return Err("管理员管道读取不完整".into());}
+        line.extend_from_slice(&chunk[..count]);
+        if newline.is_some() {return complete(line).map(Some);}
+    }
+}
+
+/// Both ends of a real pipe of the agent's kind, connected, at ordinary integrity (server, client).
+#[cfg(test)]
+pub(crate) fn connected_pair(tag: &str) -> (File, File) {
+    let own = own_identity().unwrap();
+    let name = format!(r"\\.\pipe\DotVoice.Agent.Test.{tag}.{}", std::process::id());
+    let server = create(&name, &descriptor(&own.user, &own.logon)).unwrap();
+    let client = open_client(&name).unwrap();
+    wait_for_client(&server, Instant::now() + Duration::from_secs(2)).unwrap();
+    (server, client)
 }
 
 #[cfg(test)]
@@ -383,7 +454,7 @@ mod tests {
         assert_eq!(unsafe {GetLastError()},ERROR_ACCESS_DENIED);
         let mut client=open_client(&name).unwrap();
         let mut server=server;
-        unsafe { ConnectNamedPipe(server.as_raw_handle(),null_mut()); }
+        wait_for_client(&server,Instant::now()+Duration::from_secs(2)).unwrap();
         let mut server_pid=0;
         assert_ne!(unsafe {GetNamedPipeServerProcessId(client.as_raw_handle(),&mut server_pid)},0);
         assert_eq!(server_pid,std::process::id());
@@ -410,15 +481,128 @@ mod tests {
     }
 
     #[test]
-    fn real_pipe_refuses_an_overlong_received_frame() {
+    fn a_client_that_left_before_it_was_accepted_does_not_lock_out_the_next() {
         let own=own_identity().unwrap();
-        let name=format!(r"\\.\pipe\DotVoice.Agent.Test.Frame.{}",std::process::id());
-        let mut server=create(&name,&descriptor(&own.user,&own.logon)).unwrap();
-        let client=open_client(&name).unwrap();
-        unsafe {ConnectNamedPipe(server.as_raw_handle(),null_mut());}
+        let name=format!(r"\\.\pipe\DotVoice.Agent.Test.Gone.{}",std::process::id());
+        let server=create(&name,&descriptor(&own.user,&own.logon)).unwrap();
+        drop(open_client(&name).unwrap());   // came and went before the agent accepted it
+        // Nobody else is there yet: the wait ends empty-handed, but the instance is free again.
+        assert_eq!(wait_for_client(&server,Instant::now()+Duration::from_millis(100)).unwrap_err(),NOT_CONNECTED);
+        // 0.14.12: ERROR_PIPE_BUSY here, for every client, until the agent's wait ran out.
+        let client=open_client(&name).expect("the next client reaches the agent");
+        wait_for_client(&server,Instant::now()+Duration::from_secs(2)).unwrap();
+        drop(client);
+    }
+
+    #[test]
+    fn a_long_reply_waiting_whole_is_read_in_one_poll() {
+        let (mut server,mut client)=connected_pair("Long");
+        // Within the pipe's 64 KB: all of it waits. Read 8 KB per poll, it took eight naps.
+        write_frame(&mut client,&json!({"notes":"字".repeat(18_000)})).unwrap();
+        let mut line=Vec::new();
+        let message=try_read_frame(&mut server,&mut line).unwrap().expect("one poll, the whole frame");
+        assert_eq!(message["notes"].as_str().unwrap().chars().count(),18_000);
+        assert!(line.is_empty()&&try_read_frame(&mut server,&mut line).unwrap().is_none());
+    }
+
+    #[test]
+    fn real_pipe_refuses_an_overlong_received_frame() {
+        let (mut server,client)=connected_pair("Frame");
         let read=std::thread::spawn(move||read_frame(&mut server,Duration::from_secs(5)));
         let mut bytes=vec![b'x';MAX_LINE+2];bytes[MAX_LINE+1]=b'\n';
         let _=transfer(&client,&mut bytes,true,Duration::from_secs(5));
         assert!(read.join().unwrap().unwrap_err().contains("1 MB"));
+    }
+
+    #[test]
+    fn a_client_that_comes_between_two_waits_is_still_accepted() {
+        let own=own_identity().unwrap();
+        let name=format!(r"\\.\pipe\DotVoice.Agent.Test.Between.{}",std::process::id());
+        let server=create(&name,&descriptor(&own.user,&own.logon)).unwrap();
+        let started=Instant::now();
+        assert_eq!(wait_for_client(&server,started+Duration::from_millis(80)).unwrap_err(),NOT_CONNECTED);
+        assert!(started.elapsed()>=Duration::from_millis(75)&&started.elapsed()<Duration::from_secs(2),"{:?}",started.elapsed());
+        // The agent looks whether the interface still runs here (await_interface), then waits again.
+        let mut client=open_client(&name).unwrap();
+        wait_for_client(&server,Instant::now()+Duration::from_secs(2)).unwrap();
+        write_frame(&mut client,&json!({"n":1})).unwrap();
+        let mut server=server;
+        assert_eq!(read_frame(&mut server,Duration::from_secs(2)).unwrap()["n"],1);
+        // One that comes while the agent sleeps in the wait is taken at once.
+        drop((server,client));
+        let server=create(&name,&descriptor(&own.user,&own.logon)).unwrap();
+        let accept=std::thread::spawn(move||{wait_for_client(&server,Instant::now()+Duration::from_secs(10)).unwrap();(server,Instant::now())});
+        std::thread::sleep(Duration::from_millis(150));
+        let came=Instant::now();
+        let client=open_client(&name).unwrap();
+        let (_server,taken)=accept.join().unwrap();
+        assert!(taken.saturating_duration_since(came)<Duration::from_secs(1),"{:?}",taken-came);
+        drop(client);
+    }
+
+    #[test]
+    fn a_waiting_reader_wakes_at_once_and_holds_up_no_write() {
+        let (server,mut client)=connected_pair("Wait");
+        let mut reader=server.try_clone().unwrap();let mut server=server;
+        let (send,recv)=std::sync::mpsc::channel();
+        let read=std::thread::spawn(move||{
+            let mut line=Vec::new();
+            loop {
+                match next_frame(&mut reader,&mut line,Duration::from_secs(20)) {
+                    Ok(Some(message))=>send.send((message,Instant::now())).unwrap(),
+                    Ok(None)=>panic!("twenty seconds without a frame"),
+                    Err(_)=>return Instant::now(),
+                }
+            }
+        });
+        let mut worst=Duration::ZERO;
+        for n in 0..40u64 {
+            std::thread::sleep(Duration::from_millis(5));   // the reader sleeps in its read
+            // On a synchronous handle this write would wait for that read: for ever.
+            let started=Instant::now();
+            write_frame(&mut server,&json!({"event":"level","data":n})).unwrap();
+            assert_eq!(read_frame(&mut client,Duration::from_secs(2)).unwrap()["data"],n);
+            assert!(started.elapsed()<Duration::from_secs(1),"{:?}",started.elapsed());
+            let sent=Instant::now();
+            write_frame(&mut client,&json!({"id":n})).unwrap();
+            let (message,taken)=recv.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(message["id"],n);
+            worst=worst.max(taken.saturating_duration_since(sent));
+        }
+        assert!(worst<Duration::from_millis(500),"{worst:?}");
+        let closed=Instant::now();
+        drop(client);
+        assert!(read.join().unwrap().saturating_duration_since(closed)<Duration::from_secs(2),"a closed end ends the wait");
+    }
+
+    #[test]
+    fn a_wait_given_up_never_loses_what_came_in_that_moment() {
+        // Every wait is given up after a millisecond or so while frames keep coming: the byte a
+        // cancelled read had already taken must count, or the frame it belongs to is broken.
+        let (mut server,mut client)=connected_pair("Race");
+        const FRAMES:u64=1500;
+        let write=std::thread::spawn(move||{
+            for n in 0..FRAMES {
+                write_frame(&mut client,&json!({"id":n,"text":"字".repeat((n%7) as usize)})).unwrap();
+                if n%3==0 {std::thread::sleep(Duration::from_micros(300+(n%11)*170));}
+            }
+            client
+        });
+        let (mut line,mut quiet,mut next)=(Vec::new(),0u32,0u64);
+        let until=Instant::now()+Duration::from_secs(30);
+        while next<FRAMES {
+            assert!(Instant::now()<until,"frame {next} never came");
+            match next_frame(&mut server,&mut line,Duration::from_millis(next%2)).unwrap() {
+                Some(message)=>{
+                    assert_eq!(message["id"],next);
+                    assert_eq!(message["text"].as_str().unwrap().chars().count() as u64,next%7);
+                    next+=1;
+                }
+                None=>quiet+=1,
+            }
+        }
+        assert!(quiet>0,"some waits were given up");
+        assert!(line.is_empty());
+        drop(write.join().unwrap());
     }
 }

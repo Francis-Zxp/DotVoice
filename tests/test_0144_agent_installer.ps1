@@ -111,6 +111,16 @@ try {
     Assert-True (Test-Path -LiteralPath (Join-Path $paths.Protected 'Temp')) 'Protected agent Temp is absent.'
     $status = Get-DotVoiceProtectedStatus $paths
     Assert-True ($status.agent_protocol -eq 1 -and $status.agent_capable -and $status.pin_ok -and $status.task_enabled) 'Status did not expose verified capability and enabled state.'
+    # A fault of the ordinary install folder is no fault of the administrator copy (0.14.14): it stays in
+    # use, and nothing is offered from that folder.
+    $sourceCore = Join-Path $source 'core\dotvoice-core.exe'
+    $sourceText = [IO.File]::ReadAllText($sourceCore)
+    [IO.File]::WriteAllText($sourceCore, 'damaged')
+    $status = Get-DotVoiceProtectedStatus $paths
+    Assert-True ($status.pin_ok -and $status.agent_capable -and $status.agent_protocol -eq 1) 'A damaged ordinary install made the verified administrator copy look outdated.'
+    Assert-True ($status.error -and !$status.source_verified -and !$status.refresh_available -and !$status.current) 'A damaged ordinary install was not reported, or was offered.'
+    [IO.File]::WriteAllText($sourceCore, $sourceText)
+    Assert-True (!(Get-DotVoiceProtectedStatus $paths).error) 'The repaired ordinary install is still reported.'
     $marker = Join-Path $paths.Protected 'agent.json'
     [IO.File]::WriteAllText($marker, '{"agent_protocol":2}')
     $status = Get-DotVoiceProtectedStatus $paths

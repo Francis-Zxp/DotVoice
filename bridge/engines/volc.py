@@ -340,22 +340,51 @@ class VolcSession(StreamSession):
         super().on_close(code, reason)
 
     def handshake_error(self, status, body, headers):
-        detail = (body or '').lower()
+        """The refusal in the user's words, with the server's own reason at the end. A 403 is not
+        always a wrong key: when a service's free trial runs out (or expires) and no paid version
+        is opened, the same key is refused with 403 - in 0.14.12 that read "API Key 不正确"."""
+        reason = server_reason(body, headers)
+        detail = f'{body or ""} {reason}'.lower()
+        said = f'（服务器：{reason}）' if reason else ''
         resource = self.client.resource()
         if 'not granted' in detail or ('resource' in detail and status == 403):
-            return (f'豆包语音未开通资源 {resource}：请在火山引擎控制台开通对应服务，'
-                    '并确认小时版/并发版、模型 1.0/2.0 与 Resource ID 一致')
-        if 'quota' in detail or 'balance' in detail or 'arrear' in detail or 'overdue' in detail:
-            return '豆包语音额度已用完或账户欠费，请到火山引擎控制台查看'
+            return (f'豆包语音未开通资源 {resource}，或它的试用额度已用完、已到期：请在火山引擎控制台开通'
+                    '（正式版按用量计费），并确认小时版/并发版、模型 1.0/2.0 与 Resource ID 一致' + said)
+        if any(word in detail for word in ('quota', 'balance', 'arrear', 'overdue', 'expire')):
+            return '豆包语音额度已用完、试用已到期或账户欠费，请到火山引擎控制台查看' + said
         if 'concurren' in detail or 'limit' in detail or status == 429:
-            return '豆包语音并发或调用频率超限，请稍后再试（并发版需要有空闲路数）'
-        if status in (401, 403) or 'grant' in detail or 'auth' in detail or 'invalid' in detail:
+            return '豆包语音并发或调用频率超限，请稍后再试（并发版需要有空闲路数）' + said
+        if status == 403:
+            return ('豆包语音拒绝了这个 Key（HTTP 403）：常见原因是试用额度已用完或到期而没有开通正式版，'
+                    '或这个 Key 所在的项目没有开通流式语音识别；请到火山引擎控制台查看' + said)
+        if status == 401 or 'grant' in detail or 'auth' in detail or 'invalid' in detail:
             if self.client.auth_style() == 'api_key':
-                return '豆包语音鉴权失败：API Key 不正确（需新版控制台的 API Key）'
-            return '豆包语音鉴权失败：App ID 或 Access Token 不正确'
+                return '豆包语音鉴权失败：API Key 不正确（需新版控制台的 API Key）' + said
+            return '豆包语音鉴权失败：App ID 或 Access Token 不正确' + said
         if status >= 500:
             return f'豆包语音服务暂时不可用（HTTP {status}），请稍后重试'
-        return f'豆包语音拒绝了连接（HTTP {status}）'
+        return f'豆包语音拒绝了连接（HTTP {status}）' + said
+
+
+def server_reason(body, headers):
+    """The server's own words for a refused handshake: its X-Api-Message header, else the body's
+    "error" / "message" (else the body itself), on one line and short. Long tokens are cut out, so
+    nothing key-like is ever shown or logged."""
+    text = ''
+    for name, value in (headers or {}).items():
+        if str(name).lower() == 'x-api-message' and value:
+            text = str(value)
+            break
+    if not text and body:
+        try:
+            data = json.loads(body)
+        except ValueError:
+            data = body
+        if isinstance(data, dict):
+            data = data.get('error') or data.get('message') or ''
+        text = data if isinstance(data, str) else ''
+    text = re.sub(r'[A-Za-z0-9_\-]{24,}', '…', ' '.join(text.split()))
+    return text if len(text) <= 90 else text[:89] + '…'
 
 
 class VolcASR:

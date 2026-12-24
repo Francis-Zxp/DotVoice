@@ -5,7 +5,7 @@ chosen in prefs (engine.kind) is the single insertion path: OpenLess, a built-in
 engine (bridge.engines.cloud types the final text itself) or another dictation app
 driven by its hotkey. The core never types a result twice.
 """
-from collections import deque
+from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -15,6 +15,7 @@ import re
 import subprocess
 import threading
 import time
+import uuid
 
 from . import secrets
 from .airmouse import AirMouse
@@ -29,9 +30,10 @@ from .engines import hotkey
 from .engines.cloud import (SECRET_DASHSCOPE_API_KEY, SECRET_LLM_API_KEY, SECRET_VOLC_ACCESS_TOKEN,
                             SECRET_VOLC_API_KEY, create_backend)
 from .fast_insert import type_text
-from .instances import InstanceRegistry
+from .instances import InstanceRegistry, told_apart
 from .keymap import ACTION_SLOTS, WHEEL_ROLES, Keymap
-from .notes import NoteStore, clean_note
+from .notes import NOTE_MAX, NoteStore, clean_note, note_size
+from .openless_store import OpenLessStore
 from .prefs import Preferences
 from .pv60 import KEY_NAMES as PV60_KEYS, VOICE_KEY as PV60_VOICE_KEY, battery_percent as pv60_percent
 from .pv60_trace import PV60Trace
@@ -42,9 +44,15 @@ from .updates import UpdateWatch
 from .tidepool import CANCEL_FAILED, CANCEL_UNCONFIRMED, TidepoolAdapter
 from .usage import UsageLedger
 
-VERSION = '0.14.10'
+VERSION = '0.14.14'
 BUSY = ('starting', 'recording', 'processing')
 RESTORE_QUIET = 90  # s: restoring the voice at logon, failed connects make no error cue
+# s between tries to restore it when Tidepool cannot be paused for it yet (随拿随用 off; its receiver
+# may still be starting): only an arm the controller was given is retried by the controller.
+RESTORE_RETRY = (5, 10, 20, 30, 60, 60, 120)
+# s between tries to hand a Tidepool pause back once 随拿随用 is on (the receiver still cancels, or is away).
+HAND_BACK_RETRY = (0, 1, 2, 5, 10, 20, 60, 120)
+SHELL_EXE = 'dotvoice.exe'  # the shell: DotVoice's own windows
 MODES = ('input', 'notes', 'present')
 # Present-mode pointer tools, cycled by double-clicking the air-mouse key.
 # Double-click ⑤ cycles in this order; "mouse" draws nothing (plain air mouse).
@@ -87,6 +95,11 @@ POWER_CHECK = 30           # s between battery / mains reads
 STATUS_HEARTBEAT = 60      # s: status.json is written when it changes, and at least this often
 
 
+# One reply is at most rpc.MAX_OUTPUT (about 960 KB): the note list goes out in pages of whole notes
+# of about this size. A single note longer than NOTE_MAX (bridge.notes) cannot be sent (beside it: the
+# envelope); saving allows none, so only a file made by hand or an older version is one.
+NOTES_PAGE = 600 << 10
+
 EMPTY_REPLY = re.compile(r'(转写|识别|输入)(的)?(内容|文本|结果)?(为空|是空的)|没有(实质|有效|可整理|任何)(的)?内容|'
                          r'无(实质|有效)(性)?内容|请(提供|输入).{0,8}(文本|内容|转写)')
 
@@ -97,14 +110,17 @@ SECRET_NAMES = (SECRET_VOLC_API_KEY, SECRET_VOLC_ACCESS_TOKEN, SECRET_DASHSCOPE_
 ENGINE_NAMES = {'openless': 'OpenLess', 'volc': '豆包语音', 'dashscope': '阿里云百炼', 'hotkey': '其他语音软件'}
 VOLC_MODES = {'bigmodel_async': 'async', 'bigmodel': 'stream', 'bigmodel_nostream': 'nostream'}
 VOLC_AUTH = {'key': 'api_key', 'legacy': 'app'}
+BAILIAN_MODEL = 'fun-asr-realtime'  # offered in both regions
 ENGINE_BUSY = '正在录音或识别，请等本段结束后再更改语音引擎'
 PROBE_KINDS = ('volc', 'dashscope', 'polish')
-# Where to get keys: opened by the settings page's help links (besides GitHub reminders).
+# Where to get keys: opened by the settings page's help links (besides GitHub reminders). The
+# last is Bailian's international (Singapore) console. core_client.rs allowed_url mirrors the list.
 HELP_URLS = (
     'https://www.volcengine.com/docs/6561/1354869',
     'https://console.volcengine.com/',
     'https://help.aliyun.com/zh/model-studio/get-api-key',
     'https://bailian.console.aliyun.com/',
+    'https://modelstudio.console.alibabacloud.com/',
 )
 # Files an earlier DotVoice leaves in runtime/: their presence means this is not a fresh
 # install, so the first-run wizard does not open by itself.
@@ -177,6 +193,34 @@ class UnavailableBackend(VoiceBackend):
 def _copy_to_clipboard(text):
     from .clipboard import copy_text
     copy_text(text)
+
+
+def _foreground_hwnd():
+    """The foreground window's handle (0 when none)."""
+    from .elevation import foreground_window
+    return foreground_window()[0]
+
+
+def _typing_target():
+    """The window a recording's text belongs to, asked when the user ends it: a built-in engine
+    types only there (0: unknown, typed where the cursor is when the text comes). DotVoice's own
+    window is unknown too: its 说完了 button was clicked there, on the way back to the text box."""
+    from .elevation import foreground_window, process_name
+    hwnd, pid = foreground_window()
+    return 0 if pid and process_name(pid) == SHELL_EXE else hwnd
+
+
+def _dotvoice_in_front():
+    """One of DotVoice's own windows is in front: no dictation is ever typed into it."""
+    from .elevation import foreground_window, process_name
+    _, pid = foreground_window()
+    return bool(pid) and process_name(pid) == SHELL_EXE
+
+
+def _broken_off(reason):
+    """An engine's error as the reason a recording was cut short: it may end in '，本段已取消', but
+    what was heard by then is kept."""
+    return re.sub(r'[，,；;]\s*本段(已取消|未完成)[。.]?$', '', reason.strip())
 
 
 def sound_player_is_fake(sounds):
@@ -289,6 +333,7 @@ class Core:
         self.state = {'phase': 'disconnected', 'message': ''}
         self.result = None
         self.arm_epoch = 0
+        self.rearm = None  # (arm epoch, token) while an engine swap's re-arm is on its way (_rearm)
         self.visible = True
         self.probe = False
         self.last_key = None
@@ -309,9 +354,12 @@ class Core:
         # Several identical receivers: names, battery, which one records (instances.json).
         self.instances = InstanceRegistry(self.runtime / (prefix + 'instances.json'), tree=device_tree)
         self.notes_store = NoteStore(self.runtime / (prefix + 'notes'))
+        self.note_pages = OrderedDict()  # listing id -> its replies after the first (notes())
+        self.note_pages_lock = threading.Lock()
         # The preferred device (devices.json 'device'): 'auto' unless the user picked one. Both pens
         # stand by either way; a choice only names the pen the pages describe and its 续航 ledger.
         self.preference = 'auto'
+        self.device_options = [{**v, 'present': False} for v in PROFILES.values()]
         self.pv60_mode = None  # the user's own PV60 recording mode (devices.json pv60_mode); None: never chosen
         settings_path = self.runtime / 'devices.json'
         if settings_path.exists() and not smoke:
@@ -335,9 +383,15 @@ class Core:
         self.pv60_status = {}       # controller.pv60_view() for the device page
         self.pv60_shown = ('absent', '', None, None, None, 0, 0)  # what the page was last sent
         self.pv60_battery_at = None
-        usage_name = 'smoke-usage.json' if smoke else ('usage-pv60.json' if self.preference == 'pv60' else 'usage.json')
-        self.ledger = UsageLedger(self.runtime / usage_name)
+        # One 续航 ledger per model: a recording counts for the pen it was made with, whichever the
+        # pages show. (Before 0.14.12 usage.json took the PV60's too, unless it was the preferred one;
+        # nobody can tell those apart any more, so they stay there.)
+        self.ledgers = {'baseus': UsageLedger(self.runtime / (prefix + 'usage.json')),
+                        'pv60': UsageLedger(self.runtime / (prefix + 'usage-pv60.json'))}
+        self.recorder = (None, None)  # (model, receiver id) of the current recording, or the last one
         self.prefs = Preferences(prefs_path, self._legacy_prefs(), existing=existing)
+        self.prefs_emit_lock = threading.Lock()
+        self._repair_prefs()
         if not smoke and not existing:
             # Kept at once: usage.json written on exit must not turn an unfinished wizard into "done".
             self._save_prefs()
@@ -360,7 +414,6 @@ class Core:
         # stay quiet until this monotonic time (or the first 'idle'); the retries go on as usual.
         self.restore_quiet_until = 0.0
         self.log_lock = threading.Lock()  # ui-errors.log: RPC workers, ticker and key actions
-        self.device_options = [{**v, 'present': False} for v in PROFILES.values()]
         self.airmouse = AirMouse(lambda: self.prefs.get('airmouse'),
                                  lambda: self.keymap.airmouse_vks('baseus'))
         self.airmouse.remap_enabled = False  # _apply_airmouse decides once receivers are known
@@ -406,6 +459,7 @@ class Core:
         self.controller.pv60_trace = self.pv60_trace
         self.controller.route_of = self._route_of
         self.controller.default_route = self._default_route
+        self.controller.follow = self.instances.follow
         self.controller.whisper_mode = self.prefs.get('voice', 'whisper')
         # Opt-in (prefs diagnostics.save_audio): the last recordings, raw and as sent, for
         # tuning the 气声 front end. Local files only, never uploaded (bridge.diagnostics).
@@ -419,7 +473,8 @@ class Core:
         # Present mode: the pen's own letters (④ long press: B = black screen) stay native.
         self.airmouse.guard.letters = self.app_mode != 'present'
         self.tool = self.prefs.get('present', 'tool')
-        self.tool_preview = None
+        self.tool_preview = None  # (timer, tool) while preview_tool shows one
+        self.preview_lock = threading.Lock()
         try:
             self.controller.set_destination('notes' if self.app_mode == 'notes' else 'input')
         except (ValueError, RuntimeError, TimeoutError, queue.Full):
@@ -443,14 +498,61 @@ class Core:
         present = {d['id'] for d in self.device_options if d['present']}
         return 'pv60' if present == {'pv60'} else 'baseus'
 
+    @property
+    def ledger(self):
+        """The 续航 ledger the pages show (`selected`)."""
+        return self.ledgers[self.selected]
+
+    @ledger.setter
+    def ledger(self, value):
+        self.ledgers[self.selected] = value
+
+    def _counting(self):
+        """The ledgers time passes for: the PV60's only once one was here (no empty file before)."""
+        return [ledger for model, ledger in self.ledgers.items()
+                if model in ('baseus', self.selected) or ledger.dirty or self.instances.knows(model)]
+
+    def _recorder_ledger(self):
+        """(ledger, receiver id) of the pen that records or recorded last."""
+        model, receiver = self.recorder
+        return self.ledgers.get(model) or self.ledger, told_apart(receiver)
+
+    def _count(self, problem, method, value=None):
+        """Put the recording pen's numbers in its ledger. Whatever is wrong with that file, the
+        recording goes on: the 续航 page says `problem`."""
+        ledger, receiver = self._recorder_ledger()
+        try:
+            call = getattr(ledger, method)
+            call(pen=receiver) if value is None else call(value, pen=receiver)
+        except Exception:
+            ledger.warning = problem
+
+    def _recent_sessions(self):
+        """Both pens' newest recordings, oldest first."""
+        sessions = [record for ledger in self.ledgers.values() for record in ledger.recent_sessions()]
+        sessions.sort(key=lambda record: record['ended'] if isinstance(record.get('ended'), (int, float)) else 0)
+        return sessions[-20:]
+
     def _legacy_prefs(self):
         """Carry 0.6 settings forward the first time prefs.json is created.
         The old floating-note switch is not migrated: the capsule is a new
         feature (mode feedback), so it starts enabled."""
+        saved = self.ledgers['pv60' if self.preference == 'pv60' else 'baseus'].data
         patches = []
-        if isinstance(self.ledger.data.get('reduced_motion'), bool):
-            patches.append({'appearance': {'reduced_motion': self.ledger.data['reduced_motion']}})
+        if isinstance(saved.get('reduced_motion'), bool):
+            patches.append({'appearance': {'reduced_motion': saved['reduced_motion']}})
         return patches
+
+    def _repair_prefs(self):
+        """A choice an earlier version offered that cannot work (Bailian's Paraformer is Beijing-only):
+        what the settings page does when the region is switched."""
+        conf = self.prefs.get('engine', 'dashscope')
+        if conf['region'] == 'intl' and str(conf['model']).startswith('paraformer'):
+            try:
+                self.prefs.update({'engine': {'dashscope': {'model': BAILIAN_MODEL}}}, persist=False)
+            except ValueError:
+                return
+            self._save_prefs()
 
     # -- lifecycle ------------------------------------------------------------
     def start(self):
@@ -492,17 +594,21 @@ class Core:
         if not self.smoke and self.controller.shutdown_released:
             with self.switch_lock:
                 try:
-                    self.tidepool.restore_presenter_pause()
+                    for _ in range(3):  # its receiver may still be cancelling: a moment, then it stays paused
+                        if self.tidepool.restore_presenter_pause() or getattr(self.tidepool, 'presenter_pause', None) is None:
+                            break
+                        time.sleep(.5)
                 except (OSError, ValueError, RuntimeError) as error:
                     self.log_ui_error('tidepool-restore', str(error))
         self.actions.shutdown(wait=False, cancel_futures=True)
         with self.lock:
-            try:
-                self.ledger.tick('disconnected')
-                if not self.smoke:
-                    self.ledger.save()
-            except OSError:
-                pass
+            for ledger in self._counting():
+                try:
+                    ledger.tick('disconnected')
+                    if not self.smoke:
+                        ledger.save()
+                except OSError:
+                    pass
 
     def emit(self, kind, value):
         try:
@@ -573,20 +679,29 @@ class Core:
             if kind == 'state':
                 previous = self.state['phase']
                 value = {**value, 'armed': self.controller.want_armed}
-                if isinstance(value.get('owner'), dict):
-                    # The pen recording (mic / owner / tail pass through as the controller sent them).
-                    value['owner_label'] = self._pen_label(value['owner'])
-                self.state = value
                 phase = value['phase']
+                owner = value['owner'] if isinstance(value.get('owner'), dict) else None
+                if owner is not None:
+                    # The pen recording (mic / owner / tail pass through as the controller sent them).
+                    value['owner_label'] = self._pen_label(owner)
+                if owner is not None or phase == 'starting':
+                    self.recorder = ((owner or {}).get('model'), _rid((owner or {}).get('receiver')))
+                if phase == 'idle' and (self.result or {}).get('note_error') and previous in BUSY:
+                    value['message'] = self.result['note_error']  # never "saved" beside it
+                self.state = value
                 if phase == 'starting':
                     self.result = None
                     self.live_text, self.live_source = '', None
                     self.live_partials = 0
-                try:
-                    self.ledger.tick(phase, defer=True)  # a voice switched on / off is saved after the cue
-                except OSError:
-                    self.ledger.phase = phase
-                    self.ledger.warning = '续航记录写入失败；语音输入仍可使用。'
+                recording, receiver = self._recorder_ledger()
+                for ledger in self._counting():
+                    mine = ledger is recording
+                    try:
+                        # (a voice switched on / off is saved after the cue)
+                        ledger.tick(phase if mine or phase not in BUSY else 'idle', defer=True, pen=receiver if mine else None)
+                    except OSError:
+                        ledger.phase = phase
+                        ledger.warning = '续航记录写入失败；语音输入仍可使用。'
                 sound = self._phase_sound(previous, phase, value)
                 if phase not in BUSY and self.pending_mode:
                     self._submit(self._apply_pending)
@@ -594,23 +709,30 @@ class Core:
                 # A setup-wizard test: shown in the wizard only. Nothing was typed (an external
                 # app typed into the wizard's own box) and nothing is saved as a note.
                 event = 'wizard_result'
-                self.ledger.completed()
+                self._count('本次时长未能保存；语音输入仍可使用。', 'completed')
                 heard = (value.get('text') or '').strip() or value.get('external')
                 # Never the success chime: it says "typed at the cursor", and nothing was. The
                 # wizard shows the text; the capsule says it was a test (overlay).
                 sound = None if heard else 'disarmed'
             elif kind == 'result':
+                # A built-in engine's recognition broke off: why. The text is what was heard by then,
+                # and only here is it known what became of it.
+                broken = _broken_off(value['interrupted']) if value.get('interrupted') else ''
                 if value.get('destination') == 'notes' and _empty_transcript(value):
                     value = {**value, 'note_skipped': True}
                     sound = 'disarmed'
+                    notice = f'{broken}；还没有识别出可以保存的内容' if broken else None
                 elif value.get('destination') == 'notes':
                     # The whole recording becomes one note; you decide when it ends.
                     try:
-                        note = self.notes_store.add(value.get('text', ''), [], value.get('audio_seconds'))
+                        note = self.notes_store.add(value.get('text', ''), [], value.get('audio_seconds'),
+                                                    interrupted=bool(broken))
                         value = {**value, 'note_id': note['id'] if note else None}
                         saved = note
-                    except OSError:
+                        notice = f'{broken}；已识别的部分已保存为笔记' if broken else None
+                    except (OSError, ValueError):
                         value = {**value, 'note_error': '笔记未能保存，请从本次结果复制文字。'}
+                        notice = f'{broken}；已识别的部分未能保存为笔记，请从本次结果复制' if broken else None
                 elif not value.get('external') and not (value.get('text') or '').strip():
                     # Nothing recognised, so nothing was typed: no success chime. (The hotkey
                     # bridge never sees the words: its empty text means "handed over".)
@@ -618,19 +740,19 @@ class Core:
                     sound = 'disarmed'
                     notice = f'{backend_label(self.controller.backend)} 没有识别出文字，没有输入任何内容'
                 self.result = value
-                self.ledger.completed()
+                self._count('本次时长未能保存；语音输入仍可使用。', 'completed')
                 if not value.get('note_skipped') and not value.get('empty_text'):
                     sound = 'done_notes' if value.get('destination') == 'notes' else 'done_input'
-                if value.get('not_typed') or value.get('note_error'):
-                    sound = 'error'  # nothing reached the window / the note was not saved: no success chime
+                if value.get('not_typed') or value.get('note_error') or broken:
+                    # Nothing reached the window, the note was not saved, or it is not all of what was
+                    # said: no success chime.
+                    sound = 'error'
             elif kind == 'audio_usage':
-                self.ledger.audio(value)
+                self._count('本次时长未能保存；语音输入仍可使用。', 'audio', value)
                 return
             elif kind == 'session_metrics':
-                try:
-                    self.ledger.session(value)  # with its latency: recent_sessions and status.json
-                except OSError:
-                    self.ledger.warning = '本次时长未能保存；语音输入仍可使用。'
+                # With its latency: recent_sessions and status.json.
+                self._count('本次时长未能保存；语音输入仍可使用。', 'session', value)
                 notice = self._slow_channel(value)
                 event = None  # bookkeeping only; the pages read it from the usage view
             elif kind == 'key':
@@ -645,10 +767,11 @@ class Core:
             self._sync_active(value['phase'])
             self._latch_phase(value)
             with self.lock:
-                try:
-                    self.ledger.save_pending()
-                except OSError:
-                    self.ledger.warning = '续航记录写入失败；语音输入仍可使用。'
+                for ledger in self._counting():
+                    try:
+                        ledger.save_pending()
+                    except OSError:
+                        ledger.warning = '续航记录写入失败；语音输入仍可使用。'
         if saved:
             self.emit('note_saved', {'id': saved['id']})
 
@@ -675,8 +798,9 @@ class Core:
         return {key: info.get(key) for key in ('kind', 'process', 'first', 'message')}
 
     def _keep_text(self, value):
-        """Typed text did not reach the window (administrator window, lock screen, UAC prompt):
-        put it on the clipboard and say so with the result; it is never lost."""
+        """Typed text did not reach the window (administrator window, lock screen, UAC prompt,
+        another window in front, a recognition that broke off): put it on the clipboard and say so
+        with the result; it is never lost."""
         text = (value.get('text') or '').strip()
         copied = False
         if text and not self.smoke:
@@ -687,7 +811,8 @@ class Core:
                 pass
         can_elevate = bool(self.uipi.own().get('can_elevate'))
         return {**value, 'copied': copied,
-                'not_typed_message': kept_message(copied, can_elevate, value.get('not_typed'))}
+                'not_typed_message': kept_message(copied, can_elevate, value.get('not_typed'),
+                                                  _broken_off(value.get('interrupted') or ''))}
 
     # -- receivers (several identical pens) ---------------------------------------
     def _emit_instances(self):
@@ -832,7 +957,7 @@ class Core:
         quiet = reason == 'engine_busy' or self._recording_now() or (
             owner is not None and reason in ('other_pen', 'starting', 'tail'))
         if latched and model in ('baseus', None):
-            rid = _rid(pen.get('receiver'))
+            rid = self.instances.follow(_rid(pen.get('receiver')))
             self.latches[rid] = pen_label or 'BS-OH085'
             recording = self.state.get('phase') in BUSY or getattr(self.controller, 'owner', None) is not None
             if reason != 'engine_busy' and recording:
@@ -894,7 +1019,8 @@ class Core:
         """controller 'latch_off' {pen, idle}: a pen reported its microphone off (75 / 7b) after a
         press that started nothing: the LED is out. A soft tick unless someone records."""
         pen = value.get('pen') if isinstance(value.get('pen'), dict) else {}
-        rid = _rid(pen.get('receiver'))
+        rid = self.instances.follow(_rid(pen.get('receiver')))
+        self._follow(self.latches)
         label = self.latches.pop(rid, None)
         if label is None and rid is None and len(self.latches) == 1:
             rid, label = self.latches.popitem()  # the receiver was not told apart: the one that is on
@@ -926,7 +1052,8 @@ class Core:
                 current = getattr(self.controller, 'owner', None)
                 owner = {'model': current.get('model'), 'receiver': current.get('id')} if isinstance(current, dict) else None
             if owner and owner.get('model') == 'baseus':
-                rid = _rid(owner.get('receiver', owner.get('id')))
+                rid = self.instances.follow(_rid(owner.get('receiver', owner.get('id'))))
+                self._follow(self.latches)
                 if rid in self.latches:
                     self.latches.pop(rid, None)
                     if self.instances.set_latched(rid, False):
@@ -939,8 +1066,19 @@ class Core:
                 self.emit('latch', {'kind': 'reminder', 'title': title, 'hint': hint, 'pen_label': '、'.join(labels)})
                 self._fallback_notice(title, hint)
 
+    def _follow(self, table):
+        """What `table` (by receiver id) keeps of a pen that went by its model's stand-in moves to
+        the receiver it turned out to be."""
+        for old in list(table):
+            now = self.instances.follow(old)
+            if now != old:
+                kept = table.pop(old, None)
+                if kept is not None:
+                    table.setdefault(now, kept)
+
     def _forget_latches(self):
         """Receivers unplugged: their latch is nothing to point out any more."""
+        self._follow(self.latches)
         for rid in list(self.latches):
             gone = (not self.instances.present_count('baseus')) if rid is None else not self.instances.is_present(rid)
             if gone:
@@ -1020,16 +1158,14 @@ class Core:
         if percent is not None:
             if self.instances.battery(receiver, percent):
                 appeared = True
-            # The usage ledger follows one pen: the lowest-numbered receiver present
-            # (with a single receiver that is always it, exactly as before).
-            primary = self.instances.primary('baseus')
-            feeds_ledger = receiver == primary or (receiver is None and self.instances.present_count('baseus') <= 1)
-            if self.preference != 'pv60' and feeds_ledger:  # the Baseus ledger (usage.json) is in use
+            # Its ledger follows one pen at a time: the lowest-numbered receiver present (with a
+            # single receiver that is always it); a charge cycle stays with the pen it began with.
+            if receiver is not None and receiver == self.instances.primary('baseus'):
                 with self.lock:
                     try:
-                        self.ledger.battery(percent)
+                        self.ledgers['baseus'].battery(percent, told_apart(receiver))
                     except OSError:
-                        self.ledger.warning = '电量已读取，但本机记录写入失败。'
+                        self.ledgers['baseus'].warning = '电量已读取，但本机记录写入失败。'
             self._battery_alert(percent, receiver)
         if appeared:
             self._emit_instances()
@@ -1260,13 +1396,26 @@ class Core:
     def _restore_arm(self):
         """Core.start: the voice was on when DotVoice last stopped (logon, reboot, update), so it
         comes back on the way the arm key does it. The controller keeps retrying while the
-        receiver or the engine is not there yet."""
+        receiver or the engine is not there yet; an exclusive arm that cannot pause Tidepool never
+        reaches it, and is tried again here. 暂停 / 取消 pressed meanwhile ends it, and so does giving
+        Tidepool the voice (恢复收音)."""
+        epoch = self.arm_epoch
         self.restore_quiet_until = time.monotonic() + RESTORE_QUIET
         if not self._coexist():
             # Exclusive: the arm pauses Tidepool first, which needs its first status.
             self.tidepool_polled.wait(20)
-        if not self.closed.is_set():
-            self._key_arm(remember=False)
+        for turn, pause in enumerate(RESTORE_RETRY + (None,)):
+            if self.closed.is_set():
+                return
+            answer = self._action('arm', epoch=epoch)
+            if not answer.get('error') or answer.get('superseded') or self.closed.is_set():
+                return
+            if pause is None:
+                self.emit('notice', f"{answer['error']}；笔的语音输入仍是暂停，请点「启用语音」重试")
+                return
+            if turn == 0:
+                self.emit('notice', f"{answer['error']}；会自动重试启用笔的语音输入")
+            self.closed.wait(pause)
 
     def _remember_armed(self, armed):
         """The user's own 启用 / 暂停 (UI, tray, keys, hotkey, wizard), kept in prefs voice.armed
@@ -1274,11 +1423,17 @@ class Core:
         try:
             if self.smoke or self.prefs.get('voice', 'armed') == armed:
                 return
-            data = self.prefs.update({'voice': {'armed': armed}}, persist=False)
+            self.prefs.update({'voice': {'armed': armed}}, persist=False)
         except (KeyError, TypeError, ValueError):  # like _coexist: never fails the arm itself
             return
         self._save_prefs()
-        self.emit('prefs', data)
+        self._emit_prefs()
+
+    def _emit_prefs(self):
+        """The settings as they are now, for the pages. Changes come from several threads: read and
+        sent in one piece, the last one sent is never an older state."""
+        with self.prefs_emit_lock:
+            self.emit('prefs', self.prefs.snapshot())
 
     def _quick_note(self, code=None, receiver=None, model='baseus', busy=False, epoch=None):
         """⑦ short press: 7a turns the pen microphone on (start a note in any mode),
@@ -1357,6 +1512,7 @@ class Core:
 
     def _battery_alert(self, percent, receiver=None):
         """Low-battery cue once per level and per pen (two pens never re-arm each other)."""
+        self._follow(self.battery_alerted)
         alerted = self.battery_alerted.setdefault(receiver, set())
         if percent >= 50:
             alerted.clear()
@@ -1376,8 +1532,11 @@ class Core:
         options = available_profiles(found)
         with self.lock:
             had_pen = any(d['id'] == 'baseus' and d['present'] for d in self.device_options)
+            had_any = any(d['present'] for d in self.device_options)
             changed = options != self.device_options
+            shown = self.selected
             self.device_options = options
+            shown = self.selected != shown  # 自动: the pages now describe the other model
         self._forget_gone(found)
         if had_pen and not any(d['id'] == 'baseus' and d['present'] for d in options):
             self._release_pen()
@@ -1386,8 +1545,12 @@ class Core:
             self._emit_instances()
             self._reroute()
         self._sync_receivers(options)
+        if not had_any and any(d['present'] for d in options):
+            self._pen_active()   # plugged in: the keep-awake stream starts now, before the first press
         if changed:
             self._emit_devices()
+            if shown:
+                self.emit('usage', self.usage_view())  # with its own numbers
             self._apply_airmouse()
 
     def _sync_receivers(self, options):
@@ -1490,11 +1653,11 @@ class Core:
         if zoom == current:
             return
         try:
-            data = self.prefs.update({'present': {'zoom': zoom}}, persist=False)
+            self.prefs.update({'present': {'zoom': zoom}}, persist=False)
         except ValueError:
             return
         self.emit('magnifier', {'zoom': zoom})
-        self.emit('prefs', data)
+        self._emit_prefs()
         self._save_prefs()
 
     def _toggle_laser(self, on=None):
@@ -1508,11 +1671,18 @@ class Core:
         """Whether the keep-awake stream should play now: switched on in settings and, on battery,
         while the pens are in use - a recording (its tail too), pen activity or an arm in the last
         KEEP_AWAKE_IDLE - and to the end of a cue playing on it (never started for a cue alone: it
-        could not wake the device in time). On mains power: always, as before."""
+        could not wake the device in time). On mains power: always while a pen is plugged in.
+
+        Without a pen nothing plays a start cue, and there is nothing to keep the speaker awake for:
+        up to 0.14.13 the endless silent buffer ran all day anyway, waking this process and the
+        Windows audio engine a hundred times a second and keeping the sound device powered."""
         if not self._keep_awake_setting():
             return False
         now = time.monotonic() if now is None else now
-        if not self._on_battery(now) or self.state.get('phase') in BUSY or now - self.pen_active_at < KEEP_AWAKE_IDLE:
+        if self.state.get('phase') in BUSY:
+            return True
+        if (any(d['present'] for d in self.device_options)
+                and (not self._on_battery(now) or now - self.pen_active_at < KEEP_AWAKE_IDLE)):
             return True
         return self.keep_awake.wanted and now - self.sounds.last_played < KEEP_AWAKE_CUE
 
@@ -1644,17 +1814,28 @@ class Core:
         so the display path can be checked in any mode."""
         if tool not in TOOLS or tool == 'mouse':
             return {'error': '这个工具没有画面可以预览'}
-        if self.tool_preview:
-            self.tool_preview.cancel()
-        self.emit('pointer', {'tool': tool, 'active': True, 'preview': True, 'hide_cursor': self._hide_cursor(),
-                              'zoom': self._zoom()})
+
+        def off(name):
+            self.emit('pointer', {'tool': name, 'active': False, 'preview': True, 'hide_cursor': self._hide_cursor()})
 
         def finish():
-            self.tool_preview = None
-            self.emit('pointer', {'tool': tool, 'active': False, 'preview': True, 'hide_cursor': self._hide_cursor()})
-        self.tool_preview = threading.Timer(TOOL_PREVIEW, finish)
-        self.tool_preview.daemon = True
-        self.tool_preview.start()
+            with self.preview_lock:
+                if self.tool_preview is not entry:
+                    return  # another preview has taken its place
+                self.tool_preview = None
+                off(tool)
+        timer = threading.Timer(TOOL_PREVIEW, finish)
+        timer.daemon = True
+        entry = (timer, tool)
+        with self.preview_lock:
+            previous, self.tool_preview = self.tool_preview, entry
+            if previous is not None:
+                previous[0].cancel()
+                if previous[1] != tool:
+                    off(previous[1])  # a lens on screen goes; only its own end would take it away
+            self.emit('pointer', {'tool': tool, 'active': True, 'preview': True, 'hide_cursor': self._hide_cursor(),
+                                  'zoom': self._zoom()})
+        timer.start()
         return {'tool': tool, 'seconds': TOOL_PREVIEW}
 
     def set_tool(self, tool):
@@ -1778,9 +1959,14 @@ class Core:
 
     # -- queries and settings --------------------------------------------------
     def usage_view(self):
+        """The shown pen's ledger, with both pens' newest recordings (the voice page's times)."""
         data = self.ledger.snapshot()
+        data['recent_sessions'] = self._recent_sessions()
         samples = data.get('battery_samples', [])
         battery = data.get('battery')
+        if battery and battery.get('pen'):
+            # Another receiver of this model reported too: its readings are not this pen's curve.
+            samples = [s for s in samples if s.get('pen') in (None, battery['pen'])]
         if battery:
             # Cells rebound a little after rest: keep the 15-minute low unless the
             # value rose by 5 or more (charging). The raw report stays visible.
@@ -1820,8 +2006,52 @@ class Core:
                     'elevation': dict(self.uipi.own()),
                     'smoke': self.smoke}
 
-    def notes(self):
-        return self.notes_store.list()
+    def notes(self, page=None):
+        """The note list, newest first, always whole notes (the page searches, shows and edits
+        them). What does not fit one reply follows in further ones: `next` is the `page` to ask for,
+        out of the same listing. {'stale': True}: that listing is gone, start again."""
+        if page is not None:
+            listing, _, index = str(page).partition(':')
+            with self.note_pages_lock:
+                replies = self.note_pages.get(listing)
+                if replies is None or not index.isdecimal() or int(index) >= len(replies):
+                    return {'items': [], 'stale': True}
+                reply = replies[int(index)]
+                if 'next' not in reply:
+                    del self.note_pages[listing]
+            return reply
+        data = self.notes_store.list()
+        # The first reply also carries the whole library's tags and the warning. A long first note
+        # then goes to the next reply on its own: until 0.14.12 the two together could be too long to
+        # send, and not one note showed.
+        extra = len(json.dumps({'tags': data['tags'], 'warning': data['warning']}, ensure_ascii=False,
+                               separators=(',', ':')).encode('utf-8')) + 256
+        pages, items, used, hidden = [], [], extra, 0
+        for note in data['items']:
+            size = note_size(note)
+            if size > NOTE_MAX:
+                hidden += 1
+                continue
+            if (items and used + size > NOTES_PAGE) or (not pages and used + size > NOTE_MAX):
+                pages.append(items)
+                items, used = [], 0
+            items.append(note)
+            used += size
+        pages.append(items)
+        if hidden:
+            data['warning'] = ' '.join(filter(None, (data['warning'],
+                                                     f'{hidden} 条笔记过长（接近 1 MB），无法在这里显示，原文件已保留。')))
+        listing = uuid.uuid4().hex[:12]
+        rest = [{'items': items} for items in pages[1:]]
+        for index, reply in enumerate(rest[:-1]):
+            reply['next'] = f'{listing}:{index + 1}'
+        if not rest:
+            return {**data, 'items': pages[0]}
+        with self.note_pages_lock:
+            self.note_pages[listing] = rest
+            while len(self.note_pages) > 3:  # listings nobody finished (a window that reloaded)
+                self.note_pages.popitem(last=False)
+        return {**data, 'items': pages[0], 'next': f'{listing}:0'}
 
     def update_note(self, identifier, text):
         try:
@@ -1849,6 +2079,7 @@ class Core:
 
     def prefs_set(self, patch):
         engine = isinstance(patch, dict) and 'engine' in patch
+        problem = None
         if engine:
             with self.engine_lock:
                 try:
@@ -1864,9 +2095,7 @@ class Core:
                 try:
                     self.prefs.save()
                 except OSError:
-                    self.emit('engine', self.engine_view())
-                    self.emit('prefs', data)
-                    return {'error': '已应用，但设置未能保存；重启后会恢复原来的设置。'}
+                    problem = '已应用，但设置未能保存；重启后会恢复原来的设置。'
         else:
             try:
                 data = self.prefs.update(patch)
@@ -1891,8 +2120,8 @@ class Core:
                 self.diagnostics.clear()  # switched off: the debug recordings go now
             if 'devices' in patch and data['devices']['coexist']:
                 threading.Thread(target=self._end_exclusive, name='tidepool-restore', daemon=True).start()
-        self.emit('prefs', data)
-        return data
+        self._emit_prefs()
+        return {'error': problem} if problem else data
 
     # -- speech engines -----------------------------------------------------------------
     def _build_backend(self, engine):
@@ -1906,7 +2135,8 @@ class Core:
             # Keys (and Doubao's hotwords) are read when a recording starts. Text an
             # administrator window refuses is kept (ElevatedTarget -> result not_typed).
             return create_backend(cloud_settings(engine, hotwords=self.hotwords), secret=self.secrets.load,
-                                  inserter=self.uipi.guard_typer(type_text))
+                                  inserter=self.uipi.guard_typer(type_text), foreground=_foreground_hwnd,
+                                  target=_typing_target, own=_dotvoice_in_front)
         if kind == 'hotkey':
             return hotkey.HotkeyBackend(hotkey_profile(engine['hotkey']),
                                         sender=self._guard_sender(hotkey.send_keys_scan))
@@ -1935,8 +2165,9 @@ class Core:
         """Only while idle or paused: disarm (waits until the microphone and the old engine
         are released), swap, re-arm if the voice was on."""
         control = self.controller
-        was_armed = bool(control.want_armed)
         epoch = self.arm_epoch  # a 暂停 / 取消 while the swap waits must not be undone by its re-arm
+        # Two settings changed in a row: the first swap's re-arm may still be on its way, the voice is on.
+        was_armed = bool(control.want_armed) or (self.rearm or (None,))[0] == epoch
         if was_armed:
             try:
                 control.disarm_and_wait(timeout=6)
@@ -1950,8 +2181,7 @@ class Core:
                     # The pause was already asked for: the voice was on, so it comes back on
                     # with the engine it had (the arm waits for that pause if it still ends).
                     # Its state events report whether that worked.
-                    threading.Thread(target=self._key_arm, kwargs={'remember': False, 'epoch': epoch},
-                                     name='engine-arm', daemon=True).start()
+                    self._rearm(epoch)
                     return {'error': f'{error}（语音引擎没有更换，正在恢复原来的语音输入）'}
                 return {'error': f'{error}（语音引擎没有更换）'}
         old, control.backend = control.backend, backend
@@ -1962,10 +2192,21 @@ class Core:
             except Exception:
                 pass
         if was_armed and not self.closed.is_set():
-            # As with the pen's arm key: an exclusive arm may wait for Tidepool to pause.
-            threading.Thread(target=self._key_arm, kwargs={'remember': False, 'epoch': epoch},
-                             name='engine-arm', daemon=True).start()
+            self._rearm(epoch)
         return None
+
+    def _rearm(self, epoch):
+        """engine_lock held: the voice back on after a swap, off this thread - as with the pen's arm
+        key, an exclusive arm may wait for Tidepool to pause."""
+        turn = self.rearm = (epoch, object())
+
+        def arm():
+            try:
+                self._key_arm(remember=False, epoch=epoch)
+            finally:
+                if self.rearm is turn:
+                    self.rearm = None
+        threading.Thread(target=arm, name='engine-arm', daemon=True).start()
 
     def engine_view(self):
         """For the UI: which engine runs and what to call it. Never contains a key."""
@@ -1975,7 +2216,8 @@ class Core:
                 'external': bool(getattr(backend, 'external', False))}
         profile = getattr(backend, 'profile', None) if view['external'] else None
         if profile is not None:
-            view.update(app=profile.name, profile=profile.id, combo=profile.combo, style=profile.style)
+            view.update(app=profile.name, profile=profile.id, combo=profile.combo, style=profile.style,
+                        discards=bool(getattr(backend, 'discards', False)))  # 取消本段 throws it away there too
         if isinstance(backend, UnavailableBackend):
             view['error'] = backend.message
         if kind != 'volc' and self.volc_configured():
@@ -1984,13 +2226,13 @@ class Core:
         return view
 
     def volc_configured(self, engine=None):
-        """Whether 豆包语音 could run as saved: its API Key, or App ID + Access Token. Presence
-        only (secrets.has): no key is decrypted, read or returned for this."""
+        """Whether 豆包语音 could run as saved: its API Key, or App ID + Access Token. A key copied
+        from another PC or Windows account cannot be decrypted here and counts as none."""
         conf = (engine or self.prefs.get('engine'))['volc']
         try:
             if conf.get('auth') == 'legacy':
-                return bool(conf.get('app_id')) and self.secrets.has(SECRET_VOLC_ACCESS_TOKEN)
-            return self.secrets.has(SECRET_VOLC_API_KEY)
+                return bool(conf.get('app_id') and self.secrets.masked(SECRET_VOLC_ACCESS_TOKEN))
+            return bool(self.secrets.masked(SECRET_VOLC_API_KEY))
         except (OSError, ValueError):
             return False
 
@@ -2015,9 +2257,11 @@ class Core:
             except (OSError, ValueError):
                 masked = ''
             items[name] = {'set': bool(masked), 'masked': masked}
-        return {'secrets': items}
+        return {'secrets': items, 'revision': getattr(self.secrets, 'revision', 0)}
 
-    def secret_set(self, name='', value=''):
+    def secret_set(self, name='', value='', only_new=False):
+        """only_new: saved because the field was left, not because the user asked to replace a key
+        - never over one that is there ('exists')."""
         if name not in SECRET_NAMES:
             return {'error': '不支持的密钥名称'}
         if not isinstance(value, str):
@@ -2026,7 +2270,10 @@ class Core:
         if value and (len(value) > 1024 or not value.isascii() or any(c.isspace() or ord(c) < 32 for c in value)):
             return {'error': '密钥格式不正确（不能含空格、换行或中文）'}
         try:
-            self.secrets.save(name, value)  # an empty value deletes
+            if only_new and not value:
+                return self.secret_status()
+            if self.secrets.save(name, value, only_new=bool(only_new)) is False:  # an empty value deletes
+                return {**self._secrets_changed(name), 'exists': True}
         except ValueError as error:
             return {'error': str(error)}
         except OSError:
@@ -2045,8 +2292,8 @@ class Core:
     def _secrets_changed(self, name):
         status = self.secret_status()
         self.emit('secrets', status)
-        if name in (SECRET_VOLC_API_KEY, SECRET_VOLC_ACCESS_TOKEN):
-            self.emit('engine', self.engine_view())   # suggest_volc may have changed
+        # suggest_volc may have changed, and the engine in use may have got (or lost) its key.
+        self.emit('engine', self.engine_view())
         return status
 
     def engine_test(self, kind=''):
@@ -2127,23 +2374,24 @@ class Core:
         appdata = Path(os.environ.get('APPDATA', ''))
         prefs_file = Path(getattr(backend, 'preferences_file', appdata / 'OpenLess' / 'preferences.json'))
         pin_file = Path(getattr(backend, 'pin_file', appdata / 'com.openless.app' / 'remote-input-pin.txt'))
+        # Its database first (OpenLess 2.0.5 moved preferences.json into openless.sqlite3).
+        store = getattr(backend, 'store', None) or OpenLessStore(prefs_file.parent, preferences_file=prefs_file)
         try:
             running = 'openless.exe' in self.process_names()
         except Exception:
             running = False
         remote = port = None
-        if prefs_file.exists():
-            try:
-                data = json.loads(prefs_file.read_text(encoding='utf-8-sig'))
-            except (OSError, ValueError):
-                data = None
-            if isinstance(data, dict):
-                remote = data.get('remoteInputEnabled') is not False
-                value = data.get('remoteInputPort', 8443)
-                port = value if type(value) is int and 1 <= value <= 65535 else None
+        try:
+            data = store.preferences()
+        except ValueError:
+            data = None
+        if isinstance(data, dict):
+            remote = data.get('remoteInputEnabled') is not False
+            value = data.get('remoteInputPort', 8443)
+            port = value if type(value) is int and 1 <= value <= 65535 else None
         paired = pin_file.exists()
         active = self.engine_kind == 'openless'
-        return {'installed': prefs_file.exists() or paired or running, 'running': running,
+        return {'installed': store.exists() or paired or running, 'running': running,
                 'remote_input': remote, 'paired': paired, 'port': port, 'active': active,
                 'connected': active and self.controller.phase in ('idle', 'starting', 'recording', 'processing')}
 
@@ -2306,19 +2554,14 @@ class Core:
                     raise ValueError('录音方式无效')
                 chosen = pv60_mode(mode) or self.pv60_mode
                 mode = chosen or 'toggle'
-                filename = 'usage-pv60.json' if device == 'pv60' else 'usage.json'
-                current = 'usage-pv60.json' if self.preference == 'pv60' else 'usage.json'
-                # Same file (a hold/toggle change): keep the ledger, a fresh copy would lose unsaved usage.
-                ledger = self.ledger if filename == current else UsageLedger(self.runtime / filename)
-                # Save before either owner changes. A failed write keeps the old counters and
-                # selection available for retry; a busy controller still keeps its timing phase.
+                # Save before either owner changes. A failed write keeps the selection as it was,
+                # for a retry; a busy controller still keeps its timing phase.
                 try:
                     self.ledger.tick()
                     self.ledger.save()
                 except OSError:
                     return {'error': '当前续航记录未能保存，设备未切换，请稍后重试。'}
                 self.controller.select_device(device, mode)
-                self.ledger = ledger
                 self.preference, self.mode, self.pv60_mode = device, mode, chosen
                 saved = {'device': device, 'mode': mode, **({'pv60_mode': chosen} if chosen else {})}
                 try:
@@ -2403,17 +2646,28 @@ class Core:
             return True
 
     def _end_exclusive(self):
-        """Coexist turned on: hand back a Tidepool pause an exclusive arm made earlier."""
-        if self.smoke or not self.switch_lock.acquire(timeout=20):
+        """Coexist turned on: hand back a Tidepool pause an exclusive arm made earlier - again in a
+        while when its receiver still cancels the last session or cannot be reached."""
+        if self.smoke:
             return
-        try:
-            if not self._coexist() or self.closed.is_set():
-                return  # turned off again while this waited: the exclusive pause stays as it is
-            self.tidepool.restore_presenter_pause()
-        except (OSError, ValueError, RuntimeError) as error:
-            self.log_ui_error('tidepool-restore', str(error))
-        finally:
-            self.switch_lock.release()
+        logged = False
+        for pause in HAND_BACK_RETRY:
+            if self.closed.wait(pause):
+                return
+            if not self.switch_lock.acquire(timeout=20):
+                continue
+            try:
+                if not self._coexist() or self.closed.is_set():
+                    return  # turned off again while this waited: the exclusive pause stays as it is
+                self.tidepool.restore_presenter_pause()
+            except (OSError, ValueError, RuntimeError) as error:
+                if not logged:
+                    logged = True
+                    self.log_ui_error('tidepool-restore', str(error))
+            finally:
+                self.switch_lock.release()
+            if getattr(self.tidepool, 'presenter_pause', None) is None:
+                return
 
     def tidepool_action(self, action):
         if self.closed.is_set():
@@ -2425,6 +2679,7 @@ class Core:
         if not self.switch_lock.acquire(blocking=False):
             return {'error': '正在切换语音设备，请稍后再试。'}
         rearm = False  # exclusive: the pen was on, and is let go for Tidepool
+        epoch = self.arm_epoch  # 暂停 / 取消 pressed meanwhile: the pen stays off
         try:
             try:
                 if self.closed.is_set():
@@ -2439,6 +2694,9 @@ class Core:
                     # A queue ACK also covers an earlier arm still awaiting connect.
                     self.controller.disarm_and_wait(timeout=4)
                 answer = self.tidepool.control(action)
+                if action == 'resume' and not self._coexist():
+                    with self.lock:
+                        self.arm_epoch += 1  # Tidepool has the voice now: no automatic arm takes it back
                 self.tidepool_state = self.tidepool.snapshot()
                 self.notify('tidepool', dict(self.tidepool_state))
                 return {'ok': True, 'status': dict(self.tidepool_state), 'response': answer}
@@ -2452,8 +2710,10 @@ class Core:
                         # Tidepool did not take the voice (it refused, or the pen was not let go in
                         # time) - or cannot be asked: the pen comes back on rather than neither.
                         with self.lock:
-                            self.controller.command('arm')
-                        if enabled is None:
+                            back = epoch == self.arm_epoch
+                            if back:
+                                self.controller.command('arm')
+                        if back and enabled is None:
                             self.emit('notice', '读不到 Tidepool 的状态；已恢复笔的语音输入，若 Tidepool 也在收音，请在其中暂停')
                 return {'error': str(error)}
         finally:
@@ -2510,13 +2770,15 @@ class Core:
             self.result = None
         return {'ok': True}
 
-    def mark(self, kind):
+    def mark(self, kind, device=None):
+        """续航 page: the pen it shows (`device`, its model) is full / low now."""
+        model = device if device in self.ledgers else self.selected
         with self.lock:
             try:
                 if kind == 'full':
-                    self.ledger.full()
+                    self.ledgers[model].full(told_apart(self.instances.primary(model)))
                 elif kind == 'low':
-                    self.ledger.low()
+                    self.ledgers[model].low()
                 else:
                     return {'error': '未知充电标记。'}
                 return self.usage_view()
@@ -2639,10 +2901,11 @@ class Core:
 
     def _tick_ledger(self, due):
         with self.lock:
-            try:
-                self.ledger.tick()
-            except OSError:
-                self.ledger.warning = '续航记录写入失败，请检查程序目录的写入权限。'
+            for ledger in self._counting():
+                try:
+                    ledger.tick()
+                except OSError:
+                    ledger.warning = '续航记录写入失败，请检查程序目录的写入权限。'
 
     def _tick_usage(self, due):
         now = time.monotonic()
@@ -2671,7 +2934,7 @@ class Core:
         # Numeric health evidence only: no transcript, PCM or PIN.
         with self.lock:
             pv60 = self.pv60_status
-            sessions = self.ledger.data['recent_sessions']
+            sessions = self._recent_sessions()
             health = {'version': VERSION, 'at': time.time(), 'phase': self.state['phase'],
                       'device': self.selected, 'preference': self.preference,
                       'pv60': {key: pv60.get(key) for key in ('state', 'ready', 'pen_at', 'pen_what', 'reply')},

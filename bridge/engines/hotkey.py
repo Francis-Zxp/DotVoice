@@ -484,6 +484,18 @@ class HotkeyBackend(VoiceBackend):
     def name(self):
         return self.profile.name
 
+    @property
+    def discards(self):
+        """Whether cancel() makes the app throw the dictation away (闪电说: Esc). Without such a key
+        the app can only be told to stop, and it then types what it heard."""
+        return bool(self.profile.cancel_keys)
+
+    @property
+    def stop_sent(self):
+        """The app has been told to stop and types what it heard: a cancel now changes nothing
+        there (until 0.14.12 it was reported as 本段已取消)."""
+        return self.phase == 'done'
+
     def describe(self, mic=DEFAULT_MIC):
         return self.profile.describe(mic)
 
@@ -696,15 +708,17 @@ class HotkeyBackend(VoiceBackend):
         deadline = time.monotonic() + RETRY_FOR
 
         def retry():
-            try:
-                while time.monotonic() < deadline:
-                    time.sleep(RETRY_EVERY)
-                    with self.lock:
-                        if self._stuck():
-                            self._release(list(self.held), quiet=True)
-                        if not self._stuck():
-                            return
-            finally:
+            # `retrying` ends under the lock a key-up is refused under: one refused right after this
+            # thread's last look always finds it ended and starts another.
+            while time.monotonic() < deadline:
+                time.sleep(RETRY_EVERY)
+                with self.lock:
+                    if self._stuck():
+                        self._release(list(self.held), quiet=True)
+                    if not self._stuck():
+                        self.retrying = False
+                        return
+            with self.lock:
                 self.retrying = False
 
         try:

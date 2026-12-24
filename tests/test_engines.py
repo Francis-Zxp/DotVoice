@@ -1218,6 +1218,31 @@ class SecretTests(unittest.TestCase):
                 store.save('ok.name', 'line\nbreak')
             self.assertNotIn(value, repr(store))
 
+    def test_a_file_saved_with_a_bom_keeps_its_keys_through_a_save(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'secrets.json'
+            store = secrets.SecretStore(path)
+            store.save('volc.api_key', 'volc-key-1234567890')
+            path.write_text(path.read_text(encoding='utf-8'), encoding='utf-8-sig')   # an editor's BOM
+            store.save('dashscope.api_key', 'sk-bailian-1234567890')
+            self.assertEqual(store.load('volc.api_key'), 'volc-key-1234567890')
+            self.assertEqual(store.load('dashscope.api_key'), 'sk-bailian-1234567890')
+
+    def test_a_damaged_file_is_set_aside_before_a_save_starts_over(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'secrets.json'
+            store = secrets.SecretStore(path)
+            store.save('volc.api_key', 'volc-key-1234567890')
+            damaged = path.read_text(encoding='utf-8')[:-3]   # cut short: no longer JSON
+            path.write_text(damaged, encoding='utf-8')
+            self.assertIsNone(store.load('volc.api_key'))     # a lookup moves nothing
+            self.assertEqual(list(Path(folder).glob('secrets.damaged-*.json')), [])
+            store.save('dashscope.api_key', 'sk-bailian-1234567890')
+            kept = list(Path(folder).glob('secrets.damaged-*.json'))
+            self.assertEqual(len(kept), 1)
+            self.assertEqual(kept[0].read_text(encoding='utf-8'), damaged)
+            self.assertEqual(store.load('dashscope.api_key'), 'sk-bailian-1234567890')
+
     def test_mask_rules_and_module_api(self):
         self.assertEqual(secrets.mask(''), '')
         self.assertEqual(secrets.mask('abcd'), '••••')

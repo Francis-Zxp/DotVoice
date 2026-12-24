@@ -66,13 +66,14 @@ export function StatusPill() {
   const whisper = useStore((s) => !!s.state.whisper);
   const mic = useStore((s) => micPhase(s.state));
   const tail = useStore((s) => !!s.state.tail);
+  const waiting = useStore((s) => s.state.waiting === 'pen');
   const online = ['idle', 'starting', 'recording', 'processing'].includes(phase);
   // A PV60 microphone still opening is not listening yet (a grey ring, never the green "ready"
   // dot); the tail is the last words coming in - also after a stop pressed before it went live.
-  const label = phase === 'recording' && tail ? '正在收尾' : mic ? '开麦中' : phaseLabel[phase] ?? phase;
+  const label = phase === 'recording' && tail ? '正在收尾' : mic ? '开麦中' : waiting ? '等待插笔' : phaseLabel[phase] ?? phase;
   return (
     <LiquidSurface as="span" lens={LENS.pill26} className="chip status-pill no-drag" role="status" aria-live="polite" data-phase={phase} data-mic={mic ?? undefined}>
-      <StateMark state={phase === 'recording' && !mic ? 'recording' : mic ? 'starting' : phase === 'error' ? 'error' : online ? 'ready' : 'connected'} />
+      <StateMark state={phase === 'recording' && !mic ? 'recording' : mic ? 'starting' : phase === 'error' ? 'error' : online ? 'ready' : waiting ? 'offline' : 'connected'} />
       <AnimatePresence mode="popLayout" initial={false}>
         <motion.span key={label} initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -6 }} transition={{ duration: .18 }}>
           {label}
@@ -89,9 +90,12 @@ export function TitleBar() {
     if (!inTauri) return;
     const win = getCurrentWindow();
     win.isMaximized().then(setMaximized);
+    let unmounted = false;
     let stop: (() => void) | undefined;
-    win.onResized(() => win.isMaximized().then(setMaximized)).then((u) => (stop = u));
-    return () => stop?.();
+    win.onResized(() => win.isMaximized().then(setMaximized)).then((unlisten) => {
+      if (unmounted) unlisten(); else stop = unlisten;
+    });
+    return () => { unmounted = true; stop?.(); };
   }, []);
   const win = inTauri ? getCurrentWindow() : null;
   return (
@@ -145,7 +149,8 @@ function DeviceDock({ onOpen }: { onOpen: () => void }) {
   const engine = useStore((s) => s.engine);
   const online = ['idle', 'starting', 'recording', 'processing'].includes(phase);
   const openless = engine.kind === 'openless';
-  const link = online ? (openless ? '已连接' : '就绪') : phase === 'error' ? '异常' : openless ? '未连接' : '已暂停';
+  const waiting = useStore((s) => s.state.waiting === 'pen');  // the engine answered: only a pen is missing
+  const link = online ? (openless ? '已连接' : '就绪') : phase === 'error' ? '异常' : waiting ? '就绪' : openless ? '未连接' : '已暂停';
   return (
     <div className="dock">
       <button className="dock-head" onClick={onOpen} title="打开设备页">

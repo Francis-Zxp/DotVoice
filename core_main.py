@@ -52,6 +52,10 @@ def main():
         data = _log_dir()
     else:
         data = base.parent if getattr(sys, 'frozen', False) else base
+    if elevated:
+        # The user's own folder: never written through a link by an administrator (protected_runtime).
+        from bridge.protected_runtime import assert_plain_folders
+        assert_plain_folders(data)
     data.mkdir(parents=True, exist_ok=True)
 
     from bridge.backend import OpenLessBackend, elevated_target
@@ -102,14 +106,20 @@ if __name__ == '__main__':
         sys.exit(main())
     except SystemExit:
         raise
-    except Exception:
-        folder = _log_dir()
-        folder.mkdir(parents=True, exist_ok=True)
-        (folder / 'core-error.log').write_text(traceback.format_exc(), encoding='utf-8')
+    except Exception as error:
+        message = '点声核心未能启动'
         try:
-            sys.__stdout__.buffer.write(json.dumps(
-                {'event': 'fatal', 'data': '点声核心未能启动，诊断记录：' + str(folder / 'core-error.log')},
-                ensure_ascii=False).encode('utf-8') + b'\n')
+            folder = _log_dir()
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / 'core-error.log').write_text(traceback.format_exc(), encoding='utf-8')
+            message += '，诊断记录：' + str(folder / 'core-error.log')
+        except OSError:
+            pass   # (a linked folder the elevated core refuses): the reason still goes out below
+        if type(error).__name__ == 'LinkedDataFolder':
+            message = str(error)
+        try:
+            sys.__stdout__.buffer.write(json.dumps({'event': 'fatal', 'data': message},
+                                                   ensure_ascii=False).encode('utf-8') + b'\n')
             sys.__stdout__.buffer.flush()
         except Exception:
             pass

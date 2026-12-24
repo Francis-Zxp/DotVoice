@@ -116,7 +116,8 @@ export function volcResourceChoice(resourceId: string) {
 /** Any secret field in `root` holding text that was never saved. */
 export function hasUnsavedSecret(root: ParentNode | null | undefined): boolean {
   if (!root) return false;
-  return [...root.querySelectorAll<HTMLInputElement>('.secret input')].some((input) => input.value.trim() !== '');
+  // A field saving its key (left for 测试连接 or another step: SecretField saves on blur) loses nothing.
+  return [...root.querySelectorAll<HTMLInputElement>('.secret:not([data-saving]) input')].some((input) => input.value.trim() !== '');
 }
 
 /** The test box in 试一句 (another dictation app types into it): did this round add text?

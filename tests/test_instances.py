@@ -221,7 +221,11 @@ class RegistryTests(unittest.TestCase):
         self.assertIsNone(registry.target_for(stray))
         self.assertEqual(len(registry.snapshot()), 2, 'no ghost receiver')
         registry.update_present(found(A_HID))
-        self.assertEqual(registry.observe(stray.upper()), (A_ID, False), 'one receiver: it must be that one')
+        # 0.14.12: not even with one receiver listed. A second one, plugged in a moment ago and not yet
+        # placed in the USB tree, ended the first one's recording when its own ⑥ was let go.
+        self.assertEqual(registry.observe(stray.upper()), (None, False))
+        self.assertIsNone(registry.target_for(stray))
+        self.assertEqual(registry.observe(A_HID.upper())[0], A_ID)
 
     def test_corrupt_file_starts_fresh(self):
         self.path.write_text('{not json', encoding='utf-8')

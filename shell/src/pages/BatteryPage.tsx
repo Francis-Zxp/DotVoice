@@ -132,7 +132,7 @@ export function BatteryPage() {
   const longest = Math.max(1, ...recent.map((c) => c.ended - c.started));
 
   async function mark(kind: 'full' | 'low') {
-    const data = await act<Usage>('mark', { kind });
+    const data = await act<Usage>('mark', { kind, device: selected });  // the pen this page shows
     if (data) useStore.setState({ usage: data });
     setConfirm(null);
   }

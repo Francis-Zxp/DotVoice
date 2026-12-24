@@ -33,6 +33,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install-control.ps1 -C
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install-control.ps1 -Apply
 ```
 
+本机已安装的接收器比随包的新时，`-Apply` 会直接拒绝，不会降级；`-Check` 的 `installed_version`、`candidate_version` 和 `would_downgrade` 可以先看到。随 Tidepool 固件一起更新过的接收器（如 4.4.3）自带控制接口，不需要运行这份脚本。
+
 脚本会先检查候选 Python 源码语法，备份现有接收器、已有控制模块、`run.ps1`、`run_hidden.vbs`、`config.json`、计划任务 XML 及存在的启动快捷方式，再进行一次受控重启。备份路径会打印到终端。原本未运行的接收器会保持停止。配置的备份只用于留档，升级和回退都不会覆盖当前配置。
 
 升级后，通过仅限 `127.0.0.1` 的认证状态接口检查实际接收器 PID 和新鲜状态；令牌不会打印。若检查失败，会明确报告，不能把它当作已验证可用。此时查看 `%LOCALAPPDATA%\Tidepool\logs\rx.log`，或按输出的备份目录回退：

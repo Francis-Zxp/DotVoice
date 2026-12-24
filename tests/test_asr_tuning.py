@@ -472,7 +472,8 @@ class DictionaryHotwordTests(unittest.TestCase):
             stamp = path.stat().st_mtime_ns
             path.write_text('{broken', encoding='utf-8')
             os.utime(path, ns=(stamp + 10**9, stamp + 10**9))   # re-read on the next call
-            self.assertEqual(settings.hotwords(), [])
+            # 0.14.12: being written right now (or held by another program): the words known so far stay.
+            self.assertEqual(settings.hotwords(), ['Enscape', '点声', 'OpenLess', '气声', '旧词'])
 
 
 # -- the core: hotwords into Doubao, the engine hint ---------------------------------------------

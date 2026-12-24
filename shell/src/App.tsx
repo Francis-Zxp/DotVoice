@@ -6,7 +6,7 @@ import { Boundary } from './components/Boundary';
 import { AppUpdateBanner } from './components/AppUpdate';
 import { SetupWizard } from './components/SetupWizard';
 import { ease, LiquidDefs, useReducedMotion } from './components/ui';
-import { call, isMock } from './lib/bridge';
+import { isMock } from './lib/bridge';
 import { useGlassPolicy } from './lib/glassPolicy';
 import { connectCore, useStore } from './lib/store';
 import { BatteryPage } from './pages/BatteryPage';
@@ -32,6 +32,8 @@ export function useAppearance() {
 
 export function App() {
   const [page, setPage] = useState<Page>('voice');
+  // The note clicked in 最近笔记: the notes page opens with it (null: its own choice).
+  const [openNote, setOpenNote] = useState<string | null>(null);
   const ready = useStore((s) => s.ready);
   const startupWaiting = useStore((s) => !s.connectionFailed && (!s.coreDown || s.coreRestarting));
   const mode = useStore((s) => s.mode);
@@ -51,9 +53,8 @@ export function App() {
   useEffect(() => {
     connectCore();
     document.documentElement.classList.toggle('preview', isMock);
-    const visibility = () => call('set_visible', { visible: !document.hidden }).catch(() => {});
-    document.addEventListener('visibilitychange', visibility);
-    return () => document.removeEventListener('visibilitychange', visibility);
+    // Whether the window is on the screen the shell tells the core (set_visible) as it shows and hides
+    // it: a page can be awake before its window is (lib/rest).
   }, []);
 
   // Ctrl+1…5 jumps between pages, Ctrl+, opens settings (not while typing).
@@ -97,8 +98,8 @@ export function App() {
                   exit={{ opacity: 0, transition: { duration: .09, ease: 'easeIn' } }}
                   transition={{ duration: .3, ease }}>
                   <Boundary name={page}>
-                    {page === 'voice' && <VoicePage onNotes={() => setPage('notes')} />}
-                    {page === 'notes' && <NotesPage />}
+                    {page === 'voice' && <VoicePage onNotes={(id) => { setOpenNote(id ?? null); setPage('notes'); }} />}
+                    {page === 'notes' && <NotesPage open={openNote} onOpened={() => setOpenNote(null)} />}
                     {page === 'devices' && <DevicesPage onSettings={() => setPage('settings')} />}
                     {page === 'battery' && <BatteryPage />}
                     {page === 'settings' && <SettingsPage />}

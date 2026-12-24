@@ -53,20 +53,20 @@ class KeymapTests(unittest.TestCase):
 
     def test_learning_two_taps_and_hold_classifies_fire_and_release(self):
         self.keymap.learn_start('baseus', 'arm_toggle')
-        for code in (0x71, 0x72):  # firmware latch: start then stop
+        for code in (0x7a, 0x7b):  # firmware latch: start then stop
             self.assertEqual(self.keymap.vendor('baseus', code), 'learning')
         self.assertEqual(self.keymap.learning['step'], 'hold')
         self.keymap.vendor('baseus', 0x78)
         self.clock.now += 1
         self.keymap.vendor('baseus', 0x79)
         binding = self.keymap.bindings('baseus')['arm_toggle']
-        self.assertEqual(binding['fire'], ['71', '72', '78'])
+        self.assertEqual(binding['fire'], ['78', '7a', '7b'])
         self.assertEqual(binding['ignore'], ['79'])
         self.assertIsNone(self.keymap.learning)
         self.assertEqual(self.progress[-1]['status'], 'done')
         saved = json.loads(self.path.read_text(encoding='utf-8'))
-        self.assertEqual(saved['devices']['baseus']['arm_toggle']['fire'], ['71', '72', '78'])
-        self.assertEqual(Keymap(self.path).vendor('baseus', 0x72), 'arm_toggle')
+        self.assertEqual(saved['devices']['baseus']['arm_toggle']['fire'], ['78', '7a', '7b'])
+        self.assertEqual(Keymap(self.path).vendor('baseus', 0x7a), 'arm_toggle')
 
     def test_learning_rejects_record_key_and_moves_reused_key(self):
         self.keymap.learn_start('baseus', 'cancel')

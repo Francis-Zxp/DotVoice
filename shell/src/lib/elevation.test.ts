@@ -106,16 +106,25 @@ describe('兼容管理员权限窗口', () => {
     expect(blockedChip('kept', false).hint).toContain('主窗口');
     expect(blockedChip('kept', true, 'elevated')).toEqual(blockedChip('kept', true));
     // A lock screen / UAC prompt refused the keystrokes: never blame an administrator window.
-    for (const reason of ['refused', 'partial']) {
-      const refused = blockedChip('kept', true, reason);
-      expect(refused.title).toBe('文字没能输入');
-      expect(refused.hint).toBe('已复制到剪贴板，按 Ctrl+V 粘贴');
-      expect(refused.detail).not.toContain(ELEVATION_SETTING);
+    const refused = blockedChip('kept', true, 'refused');
+    expect(refused.title).toBe('文字没能输入');
+    expect(refused.hint).toBe('已复制到剪贴板，按 Ctrl+V 粘贴');
+    expect(refused.detail).not.toContain(ELEVATION_SETTING);
+    // Some of it went in (refused midway, or the user switched windows): pasting it all would repeat the start.
+    for (const reason of ['partial', 'switched']) {
+      const partly = blockedChip('kept', true, reason);
+      expect(partly.title).toBe('只输入了一部分');
+      expect(partly.hint).toContain('先删掉已输入的部分');
+      expect(partly.detail).not.toContain(ELEVATION_SETTING);
     }
     // Another window in front by the time the text came: kept, never typed there.
     const moved = blockedChip('kept', true, 'moved');
-    expect(moved).toEqual({ title: '文字没有输入', hint: '已复制到剪贴板，按 Ctrl+V 粘贴', detail: '开始说话时的窗口已经切走' });
-    expect(blockedChip('kept', false, 'moved').hint).toContain('主窗口');
+    expect(moved).toEqual({ title: '文字没有输入', hint: '已复制到剪贴板，按 Ctrl+V 粘贴', detail: '原来的窗口已经切走' });
+    // A recognition that broke off types nothing, and says that what was heard is kept.
+    expect(blockedChip('kept', true, 'interrupted')).toMatchObject({ title: '识别中断，没有输入', hint: '已识别的部分已复制，按 Ctrl+V 粘贴' });
+    // DotVoice's own window was in front: nothing is typed into it, and the chip says why.
+    expect(blockedChip('kept', true, 'own')).toEqual({ title: '文字没有输入', hint: '已复制到剪贴板，按 Ctrl+V 粘贴', detail: '最前面是点声自己的窗口' });
+    for (const reason of ['moved', 'interrupted', 'partial', 'switched', 'refused', 'own']) expect(blockedChip('kept', false, reason).hint).toContain('主窗口');
     expect(keptToast({ not_typed_message: '核心的原话' })).toBe('核心的原话');
     expect(keptToast({ copied: true })).toContain('已复制到剪贴板');
     expect(keptToast({ copied: false })).toContain(ELEVATION_SETTING);

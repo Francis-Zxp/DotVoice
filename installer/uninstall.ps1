@@ -59,11 +59,15 @@ try {
     if (-not (Get-ChildItem -LiteralPath $target -Force)) { Remove-Item -LiteralPath $target -ErrorAction SilentlyContinue }
 } catch { }
 foreach ($folder in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs'))) {
-    $shortcut = Join-Path $folder '点声 DotVoice.lnk'
-    if (Test-Path -LiteralPath $shortcut) {
-        $shell = New-Object -ComObject WScript.Shell
-        if ($shell.CreateShortcut($shortcut).TargetPath -eq (Join-Path $expected 'DotVoice.exe')) { Remove-Item -LiteralPath $shortcut }
-    }
+    # Not WScript.Shell, which cannot open this name where the system's code page is not Chinese (install.ps1).
+    # The program is gone by now: a shortcut that cannot be read stays, it does not stop the rest.
+    try {
+        $shortcut = Join-Path $folder '点声 DotVoice.lnk'
+        if (Test-Path -LiteralPath $shortcut) {
+            $link = (New-Object -ComObject Shell.Application).Namespace([string]$folder).ParseName('点声 DotVoice.lnk').GetLink
+            if ($link.Path -eq (Join-Path $expected 'DotVoice.exe')) { Remove-Item -LiteralPath $shortcut }
+        }
+    } catch { Write-Warning ('Shortcut left in ' + $folder + ': ' + $_) }
 }
 Remove-Item -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\DotVoice' -ErrorAction SilentlyContinue
 Write-Output '点声已卸载。用户记录已保留。'

@@ -1,6 +1,6 @@
 import { AnimatePresence, motion } from 'motion/react';
 import {
-  ArrowDown, ArrowUpRight, Check, Copy, Loader2, Mic, MicOff, NotebookPen, Pause, RotateCcw, ShieldAlert, Sparkles, Square, X,
+  ArrowDown, ArrowUpRight, Check, Copy, Loader2, Mic, MicOff, NotebookPen, Pause, RotateCcw, ShieldAlert, Sparkles, Square, Unplug, X,
 } from 'lucide-react';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { MODE_ICON } from '../components/Chrome';
@@ -33,11 +33,18 @@ function useElapsed(running: boolean, since: number | null) {
   return running && since != null ? Math.max(0, Date.now() - since) : 0;
 }
 
+/* Why a dictation did not (all) reach its window, in a few words. */
+const NOT_TYPED: Partial<Record<NonNullable<Result['not_typed']>, string>> = {
+  elevated: '没能输入到管理员窗口', moved: '没有输入 · 窗口已切走', switched: '只输入了一部分', partial: '只输入了一部分',
+  interrupted: '识别中断，没有输入', own: '没有输入 · 点声窗口在最前面',
+};
+
 /* A PV60 microphone still opening (core 0.12 state.mic, lib/devices micPhase): not listening yet,
    and said so; a stop pressed before it went live is the tail with nothing heard. */
 type MicPhase = ReturnType<typeof micPhase>;
 
-export function VoicePage({ onNotes }: { onNotes?: () => void }) {
+/** `onNotes`: show the notes page, with one note when it was clicked. */
+export function VoicePage({ onNotes }: { onNotes?: (id?: string) => void }) {
   const state = useStore((s) => s.state);
   const mode = useStore((s) => s.mode);
   const result = useStore((s) => s.result);
@@ -81,6 +88,7 @@ export function VoicePage({ onNotes }: { onNotes?: () => void }) {
     text = result.external ? `${handedTo(result.app)}。\n文字由它直接输入到光标处。`
       : result.text?.trim() ? result.text.trim() : '本次没有识别到文字。';
   }
+  else if (state.waiting === 'pen') text = `还没有插入翻页笔。\n插上接收器，${narrow ? '\n' : ''}就能按笔上的 ${recordKeyText} 说话。`;
   else if (phase === 'disconnected') text = `${greeting()}。\n启用语音后，${narrow ? '\n' : ''}按笔上的 ${recordKeyText} 开始说话。`;
   // The core's own reason (OpenLess not reachable, a key missing): the core keeps retrying by
   // itself while voice stays on. An exited core is said by the banner and restarted from here.
@@ -186,12 +194,13 @@ function StatusLine({ result }: { result: Result | null }) {
   const pens = useStore((s) => s.instances.filter((p) => p.present).length);
   const owner = pens >= 2 && phase === 'recording' && state.owner_label ? state.owner_label : '';
   const handed = result?.external ? handedTo(result.app)
-    : result?.not_typed ? (result.not_typed === 'elevated' ? '没能输入到管理员窗口' : '文字没能输入')
+    : result?.not_typed ? NOT_TYPED[result.not_typed] ?? '文字没能输入'
     : engine.kind === 'openless' ? '已交给 OpenLess 输入' : `已输入 · ${engine.label}`;
   // Same words as the result card: no check mark for a result that saved or typed nothing.
   const outcome = result?.destination === 'notes'
     ? (result.note_skipped ? <><MicOff size={14} />未保存 · 没有识别到内容</>
-      : result.note_error ? <><i className="dot" data-tone="bad" />笔记未能保存</> : <><Check size={14} />已保存为笔记</>)
+      : result.note_error ? <><i className="dot" data-tone="bad" />笔记未能保存</>
+      : result.interrupted ? <><Unplug size={14} />识别中断 · 只保存了一部分</> : <><Check size={14} />已保存为笔记</>)
     : result?.empty_text ? <><MicOff size={14} />没有识别出文字</>
     : <>{result?.not_typed ? <ShieldAlert size={14} /> : <Check size={14} />}{handed}</>;
   const listening = phase === 'recording' && !mic;
@@ -199,7 +208,8 @@ function StatusLine({ result }: { result: Result | null }) {
   const elapsed = useElapsed(listening && !state.tail, micAt);
   const thinkElapsed = useElapsed(phase === 'processing', phaseAt);
   const reason = phase === 'error' ? (coreDown || engine.error || state.message || '') : '';
-  const key = mic ? mic : listening ? (state.tail ? 'tail' : 'listen') : phase === 'idle' && result ? 'result' : phase;
+  const waiting = state.waiting === 'pen';
+  const key = waiting ? 'waiting' : mic ? mic : listening ? (state.tail ? 'tail' : 'listen') : phase === 'idle' && result ? 'result' : phase;
   // The stop pressed while the microphone was still opening: the tail, no "press again" any more.
   const content = mic === 'unheard' ? <><Loader2 size={14} className="animate-spin" />正在收尾…</>
     : mic ? <><Loader2 size={14} className="animate-spin" />{mic === 'slow' ? '麦克风还在打开' : '开麦中…'}</>
@@ -207,6 +217,7 @@ function StatusLine({ result }: { result: Result | null }) {
     : phase === 'processing' ? <><Loader2 size={14} className="animate-spin" />正在想<span className="num opacity-60">{(thinkElapsed / 1000).toFixed(1)} 秒</span></>
     : phase === 'starting' ? <><Loader2 size={14} className="animate-spin" />正在接入</>
     : result && phase === 'idle' ? outcome
+    : waiting ? <><StateMark state="offline" />等待插入翻页笔</>
     : phase === 'disconnected' ? <><StateMark state="connected" />已暂停</>
     : phase === 'error' ? <span className="flex items-center gap-2" title={reason} data-error-reason={reason || undefined}><StateMark state="error" />连接异常</span>
     : <><StateMark state="ready" />等你说话</>;
@@ -275,6 +286,9 @@ function Controls({ listening, mic, narrow, reduced, recordKey }: {
   const restarting = useStore((s) => s.coreRestarting);
   const usage = useStore((s) => s.usage);
   const notify = useStore((s) => s.notify);
+  const engine = useStore((s) => s.engine);
+  const waiting = useStore((s) => s.state.waiting === 'pen');
+  const keeps = engine.external && engine.discards === false;
   const busy = ['starting', 'recording', 'processing'].includes(phase);
   const ring = useRef<HTMLSpanElement>(null);
   // An exited core cannot be armed: the orb restarts it (or waits while the shell restarts it).
@@ -282,7 +296,8 @@ function Controls({ listening, mic, narrow, reduced, recordKey }: {
   const config = down
     ? (restarting ? { icon: Loader2, label: '正在重启核心…', action: '', tone: 'calm' } : { icon: RotateCcw, label: '重新启动核心', action: 'restart', tone: 'brand' })
     : {
-      disconnected: { icon: Mic, label: '启用语音', action: 'arm', tone: 'brand' },
+      // On already, only without a pen: the one thing left to do here is to switch it off.
+      disconnected: waiting ? { icon: Pause, label: '暂停语音', action: 'disarm', tone: 'calm' } : { icon: Mic, label: '启用语音', action: 'arm', tone: 'brand' },
       idle: { icon: Pause, label: '暂停语音', action: 'disarm', tone: 'calm' },
       starting: { icon: Loader2, label: '正在接入', action: '', tone: 'calm' },
       // A microphone still opening (or stopped before it went live) is not listening: no coloured stage to sit on.
@@ -317,7 +332,9 @@ function Controls({ listening, mic, narrow, reduced, recordKey }: {
           {busy && (
             <motion.button key="cancel" className="btn btn-ghost btn-sm" style={listening ? { color: 'rgba(255,255,255,.88)' } : undefined}
               initial={{ opacity: 0, x: -6 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: -6 }} transition={spring.snappy}
-              onClick={() => act('action', { action: 'cancel' })}><X size={14} />取消本段</motion.button>
+              // Another app that cannot throw a dictation away only stops: what it heard is still typed.
+              title={keeps ? `${engine.label}没有取消功能：结束后它仍会输入已经听到的话` : undefined}
+              onClick={() => act('action', { action: 'cancel' })}><X size={14} />{keeps ? '结束本段' : '取消本段'}</motion.button>
           )}
         </AnimatePresence>
       </div>
@@ -357,22 +374,25 @@ function ResultCard({ result }: { result: Result }) {
   }
   const notes = result.destination === 'notes';
   const external = !!result.external;
-  const refused = !notes && !!result.not_typed;  // the keystrokes did not arrive (administrator window, lock screen, UAC)
+  const refused = !notes && !!result.not_typed;  // it did not (all) arrive (administrator window, lock screen, another window …)
   const elevated = refused && result.not_typed === 'elevated';
+  const partly = result.not_typed === 'partial' || result.not_typed === 'switched';
+  const cut = notes && !!result.interrupted;  // the recognition broke off: only what was heard by then
   const empty = !notes && !external && !!result.empty_text;  // nothing recognised, nothing typed
   const unsaved = notes && (!!result.note_skipped || !!result.note_error);
-  const timing = result.seconds != null && !external && !refused && !empty && !unsaved ? `结束后 ${result.seconds.toFixed(2)} 秒完成` : '';
-  const detail = notes ? (unsaved ? '' : '可在笔记页编辑、打标签') : external ? '它会把文字直接输入到光标处；点声看不到文字'
-    : refused ? (result.copied ? '已复制到剪贴板，按 Ctrl+V 粘贴' : '请复制后粘贴') + (elevated ? ' · 设置 → 通用 → 兼容管理员权限窗口' : '')
+  const timing = result.seconds != null && !external && !refused && !empty && !unsaved && !cut ? `结束后 ${result.seconds.toFixed(2)} 秒完成` : '';
+  const detail = notes ? (unsaved ? '' : cut ? result.interrupted! : '可在笔记页编辑、打标签') : external ? '它会把文字直接输入到光标处；点声看不到文字'
+    : refused ? (partly ? (result.copied ? '全文已复制：先删掉已输入的部分，再粘贴' : '请复制全文，先删掉已输入的部分')
+      : result.copied ? '已复制到剪贴板，按 Ctrl+V 粘贴' : '请复制后粘贴') + (elevated ? ' · 设置 → 通用 → 兼容管理员权限窗口' : '')
     : empty ? '没有输入任何内容' : '点声不会自动发送或回车';
   return (
     <motion.div initial={{ opacity: 0, y: 18, scale: .97 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: 10, scale: .98 }} transition={spring.soft}
       className={`mode-${notes ? 'notes' : 'input'} floating mx-6 mb-2 flex items-center gap-3 rounded-[18px] py-3 pl-4 pr-3`}>
       <span className="mode-gradient grid h-9 w-9 shrink-0 place-items-center rounded-full text-white" style={{ boxShadow: '0 6px 14px -6px var(--mode)' }}>
-        {notes ? <NotebookPen size={16} /> : refused ? <ShieldAlert size={16} /> : empty ? <MicOff size={16} /> : <Check size={17} />}
+        {cut ? <Unplug size={16} /> : notes ? <NotebookPen size={16} /> : refused ? <ShieldAlert size={16} /> : empty ? <MicOff size={16} /> : <Check size={17} />}
       </span>
       <div className="min-w-0 flex-1">
-        <div className="text-[13.5px] font-semibold">{notes ? (result.note_skipped ? '没有识别到内容，未保存' : result.note_error || '已保存到笔记') : external ? handedTo(result.app) : refused ? (elevated ? '没能输入到管理员窗口' : '文字没能输入') : empty ? '没有识别出文字' : '已输入到光标处'}</div>
+        <div className="text-[13.5px] font-semibold">{notes ? (result.note_skipped ? '没有识别到内容，未保存' : result.note_error || (cut ? '识别中断，只保存了已识别的部分' : '已保存到笔记')) : external ? handedTo(result.app) : refused ? NOT_TYPED[result.not_typed!] ?? '文字没能输入' : empty ? '没有识别出文字' : '已输入到光标处'}</div>
         <div className="faint truncate text-[12px]">{[timing, detail].filter(Boolean).join(' · ')}</div>
       </div>
       {/* Nothing to copy from an empty result (copying '' would clear the clipboard). */}
@@ -429,20 +449,21 @@ function ModeCard({ compact }: { compact: boolean }) {
   );
 }
 
-function RecentNotes({ onOpen }: { onOpen?: () => void }) {
+function RecentNotes({ onOpen }: { onOpen?: (id?: string) => void }) {
   const notes = useStore((s) => s.notes);
+  const loaded = useStore((s) => s.notesLoaded);
   // The column below the mode card is the notes': as many as fit, the last ones fading out.
   const latest = [...notes].sort((a, b) => b.created - a.created).slice(0, 8);
   return (
     <Glass className="flex min-h-[104px] flex-1 basis-0 flex-col overflow-hidden px-2 py-2">
       <div className="flex items-center justify-between px-2.5 pb-1 pt-1">
         <span className="eyebrow">最近笔记</span>
-        <button className="btn btn-ghost btn-sm -mr-1 h-7 px-2.5" onClick={onOpen}>全部<ArrowUpRight size={13} /></button>
+        <button className="btn btn-ghost btn-sm -mr-1 h-7 px-2.5" onClick={() => onOpen?.()}>全部<ArrowUpRight size={13} /></button>
       </div>
-      {latest.length === 0 && <Empty className="py-5" icon={<NotebookPen size={20} />} title="还没有笔记">切到笔记模式说一段话，会出现在这里。</Empty>}
+      {loaded && latest.length === 0 && <Empty className="py-5" icon={<NotebookPen size={20} />} title="还没有笔记">切到笔记模式说一段话，会出现在这里。</Empty>}
       <div className="fade-bottom relative z-[1] min-h-0 flex-1 overflow-hidden">
         {latest.map((n, i) => (
-          <motion.button key={n.id} onClick={onOpen} className="tile block w-full px-2.5 py-2"
+          <motion.button key={n.id} onClick={() => onOpen?.(n.id)} data-recent-note={n.id} className="tile block w-full px-2.5 py-2"
             initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} transition={{ ...spring.soft, delay: i * .04 }}>
             <span className="faint flex items-center gap-2 text-[11px]"><span className="num">{dayLabel(n.created)} {clock(n.created)}</span>
               {n.tags.slice(0, 1).map((t) => <span key={t}>#{t}</span>)}</span>

@@ -134,12 +134,13 @@ function Restore-DotVoiceTask($State, $UserSid) { if ($State) { $script:events.A
 function Remove-DotVoiceProtectedTree($Root, $Parent) {
     $script:events.Add('remove:' + [IO.Path]::GetFileName($Root))
     if ($script:failBackupCleanup -and $Root -like '*DotVoice-backup-*') { throw 'mock backup file locked' }
+    if ($script:failStageCleanup -and $Root -like '*DotVoice-stage-*') { throw 'mock stage file locked' }
     $script:existing[$Root]=$false
 }
 function Reset-Transaction {
     $script:events = [Collections.Generic.List[string]]::new()
     $script:existing = @{ 'C:\test\DotVoice'=$true }
-    $script:failStage = $false; $script:failTask = $false; $script:failBackupCleanup = $false
+    $script:failStage = $false; $script:failTask = $false; $script:failBackupCleanup = $false; $script:failStageCleanup = $false
 }
 $paths = [pscustomobject]@{Source='C:\source\DotVoice'; Parent='C:\test'; Protected='C:\test\DotVoice'}
 $source = [pscustomobject]@{version='0.13.0'; manifest_sha256=('a' * 64); files=@()}
@@ -158,6 +159,11 @@ Reset-Transaction; $script:failStage=$true
 Assert-Rejected { Install-DotVoiceProtectedCopy $paths $source $user } 'Stage hash failure was ignored.'
 Assert-True ($script:existing[$paths.Protected] -and !(@($script:events | Where-Object { $_ -like 'move:*' }).Count)) 'Invalid stage disturbed the safe existing copy.'
 Assert-True (!$script:events.Contains('stop')) 'A failed stage stopped the working old instance.'
+# 0.14.13: a staged copy a scanner still holds never replaces the reason the update failed.
+Reset-Transaction; $script:failStage=$true; $script:failStageCleanup=$true
+$stageError=$null
+try { Install-DotVoiceProtectedCopy $paths $source $user } catch { $stageError=$_.Exception.Message }
+Assert-True ($stageError -eq 'mock stage hash mismatch') "The stage cleanup replaced the reason the update failed: $stageError"
 Reset-Transaction; $script:failTask=$true
 Assert-Rejected { Install-DotVoiceProtectedCopy $paths $source $user } 'Task registration failure was ignored.'
 Assert-True ($script:existing[$paths.Protected] -and @($script:events | Where-Object { $_ -like 'move:DotVoice-backup-*:DotVoice' }).Count -eq 1) 'Task failure did not restore the previous protected copy.'
@@ -170,7 +176,23 @@ $retainedBackup = @($script:existing.Keys | Where-Object { $_ -like '*DotVoice-b
 Assert-True ($script:events.Contains('restart')) 'Backup cleanup failure prevented restarting the committed refresh.'
 Assert-True ($script:existing[$paths.Protected] -and $retainedBackup.Count -eq 1) 'Backup cleanup failure removed the committed copy or its retained backup.'
 Assert-True (!$script:events.Contains('restore-task') -and !@($script:events | Where-Object { $_ -like 'move:DotVoice-backup-*:DotVoice' }).Count) 'Backup cleanup failure rolled back a committed refresh.'
-Assert-True ($cleanupError -like '*已更新*' -and $cleanupError -like '*已保留*' -and $cleanupError.Contains($retainedBackup[0])) 'Backup cleanup failure did not report the committed restart and retained backup path.'
+# 0.14.12: and it is no failure. Thrown, the shell said "设置未更改" about an update that was in place.
+Assert-True (!$cleanupError) "A committed refresh was reported as failed: $cleanupError"
+function Get-ChildItem($LiteralPath, [switch]$Directory, [switch]$Force, [switch]$Recurse, $ErrorAction) {
+    if ($LiteralPath -eq 'C:\test') { $script:existing.Keys | Where-Object { $_ -like '*DotVoice-backup-*' -and $script:existing[$_] } | ForEach-Object { [pscustomobject]@{Name=[IO.Path]::GetFileName($_);FullName=$_} } }
+}
+$script:failBackupCleanup=$false
+Install-DotVoiceProtectedCopy $paths $source $user
+Assert-True (!@($script:existing.Keys | Where-Object { $_ -like '*DotVoice-backup-*' -and $script:existing[$_] }).Count) 'The files an earlier update had to leave behind were not removed by the next one.'
+# 0.14.13: so is a copy a failed update had staged (0.14.12 matched backups only).
+$leftStage = 'C:\test\DotVoice-stage-' + ('c' * 32)
+$script:existing[$leftStage] = $true
+function Get-ChildItem($LiteralPath, [switch]$Directory, [switch]$Force, [switch]$Recurse, $ErrorAction) {
+    if ($LiteralPath -eq 'C:\test') { $script:existing.Keys | Where-Object { $_ -like '*DotVoice-*-*' -and $script:existing[$_] } | ForEach-Object { [pscustomobject]@{Name=[IO.Path]::GetFileName($_);FullName=$_} } }
+}
+Remove-DotVoiceOldBackups $paths
+Assert-True (!$script:existing[$leftStage]) 'A copy a failed update had staged was never removed.'
+Remove-Item Function:\Get-ChildItem
 
 # A successful first registration can still fail its descriptor readback.
 . ([scriptblock]::Create($functionBodies['Set-DotVoiceTask']))
@@ -241,6 +263,18 @@ Reset-Transaction; $script:descriptorFailure=$false
 Install-DotVoiceProtectedCopy $paths $source $user
 Assert-True (!$script:events.Contains('concurrent-launch') -and $script:taskEnabled -and $script:events.IndexOf('restart') -gt $script:events.IndexOf('register-task')) 'A committed replacement ran during registration or was not enabled afterward.'
 Assert-True (!$script:events.Contains('below-normal')) 'The task would start the pen and microphone below normal priority (the scheduler default 7).'
+# A task disabled earlier (by hand, or left so by a rollback) came out of every 重新加固 disabled again.
+function Stop-DotVoiceProtectedCopy($Paths) {
+    $script:events.Add('stop'); $script:taskEnabled=$false
+    [pscustomobject]@{WasRunning=$false;WasEnabled=$false;TaskXml=$script:previousTask;TaskSddl='safe'}
+}
+Reset-Transaction
+Install-DotVoiceProtectedCopy $paths $source $user
+Assert-True $script:taskEnabled 'A refresh the user asked for left the task disabled.'
+Reset-Transaction; $script:descriptorFailure=$true
+Assert-Rejected { Install-DotVoiceProtectedCopy $paths $source $user } 'Descriptor readback failure was ignored.'
+Assert-True (!$script:taskEnabled) 'A rolled-back refresh enabled a task that had been disabled.'
+$script:descriptorFailure=$false
 
 # Refresh accepts a verified equal version for re-hardening, but refuses downgrades.
 function Get-DotVoicePaths($SourceRoot) { return $paths }

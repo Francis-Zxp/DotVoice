@@ -102,11 +102,34 @@ export interface BlockedChip { title: string; hint: string; detail: string }
 
 export function blockedChip(kind: 'elevated' | 'kept', copied = false, reason: string = 'elevated'): BlockedChip {
   if (kind === 'kept' && reason === 'moved') {
-    // Another window came to the front after the recording started: never typed into that one.
+    // Another window is in front now: never typed into that one.
     return {
       title: '文字没有输入',
       hint: copied ? '已复制到剪贴板，按 Ctrl+V 粘贴' : '文字保留在点声主窗口的本次结果里',
-      detail: '开始说话时的窗口已经切走',
+      detail: '原来的窗口已经切走',
+    };
+  }
+  if (kind === 'kept' && reason === 'own') {
+    // DotVoice's own window was in front: nothing is ever typed into it.
+    return {
+      title: '文字没有输入',
+      hint: copied ? '已复制到剪贴板，按 Ctrl+V 粘贴' : '文字保留在点声主窗口的本次结果里',
+      detail: '最前面是点声自己的窗口',
+    };
+  }
+  if (kind === 'kept' && reason === 'interrupted') {
+    return {
+      title: '识别中断，没有输入',
+      hint: copied ? '已识别的部分已复制，按 Ctrl+V 粘贴' : '已识别的部分在点声主窗口的本次结果里',
+      detail: '不完整的文字不会直接输入',
+    };
+  }
+  if (kind === 'kept' && (reason === 'switched' || reason === 'partial')) {
+    // The start is in already: pasting the whole text as it is would repeat it.
+    return {
+      title: '只输入了一部分',
+      hint: copied ? '全文已复制：先删掉已输入的部分，再粘贴' : '全文保留在点声主窗口的本次结果里',
+      detail: reason === 'switched' ? '输入到一半时切换了窗口' : '系统中途拒绝了模拟输入（可能是锁屏或 UAC 提示）',
     };
   }
   if (kind === 'kept' && reason !== 'elevated') {

@@ -25,6 +25,8 @@ export interface CoreState {
   phase: Phase;
   message: string;
   armed?: boolean;
+  /** 'disconnected' while the voice is on: no pen's receiver is plugged in. It connects by itself then. */
+  waiting?: 'pen';
   destination?: 'input' | 'notes';
   /** The current session applies whisper (气声) boosting. */
   whisper?: boolean;
@@ -146,12 +148,18 @@ export interface EngineInfo {
   error?: string;
   /** Doubao's key is saved but another engine runs (presence only, never the key). */
   suggest_volc?: boolean;
+  /** Another app's dictation: cancelling throws it away there too (false: the app still types it). */
+  discards?: boolean;
 }
 
 export type SecretName = 'volc.api_key' | 'volc.access_token' | 'dashscope.api_key' | 'llm.api_key';
 /** secret_status(): whether each key is saved, masked ("••••abcd"). Never the value. */
 export interface SecretStatus {
   secrets: Record<SecretName, { set: boolean; masked: string }>;
+  /** Counts the changes of any key (two keys can look alike when masked). */
+  revision?: number;
+  /** secret_set with only_new: there was a key already, nothing was written. */
+  exists?: boolean;
 }
 
 export interface HotkeyApp {
@@ -303,6 +311,18 @@ export interface Note {
   text: string;
   duration?: number;
   updated?: number;
+  /** The recognition broke off (network, server): only what was heard by then. */
+  interrupted?: boolean;
+}
+
+/** notes(): whole notes, newest first. A long library comes in several replies: `next` is the `page`
+    to ask for; `stale`: that listing is gone, start again. */
+export interface NoteList {
+  items: Note[];
+  tags?: string[];
+  warning?: string;
+  next?: string;
+  stale?: boolean;
 }
 
 export interface Cycle {
@@ -356,10 +376,14 @@ export interface Result {
   /** The hotkey bridge: another app typed the words (text is empty). */
   external?: boolean;
   app?: string;
-  /** The typed text did not arrive: an administrator window dropped it ('elevated'), Windows
-      refused some ('partial') or all ('refused') keystrokes, or another window came to the front
-      after the start ('moved'). It is kept (and, copied, on the clipboard). */
-  not_typed?: 'elevated' | 'partial' | 'refused' | 'moved';
+  /** The typed text did not (all) arrive: an administrator window dropped it ('elevated'), Windows
+      refused some ('partial') or all ('refused') keystrokes, another window came to the front before
+      ('moved') or while ('switched') it was typed, DotVoice's own window was in front ('own': never
+      typed into), or the recognition broke off ('interrupted': half a sentence is not typed). It is
+      kept (and, copied, on the clipboard). */
+  not_typed?: 'elevated' | 'partial' | 'refused' | 'moved' | 'switched' | 'interrupted' | 'own';
+  /** The recognition broke off, and why: the text is only what was heard by then. */
+  interrupted?: string;
   copied?: boolean;
   not_typed_message?: string;
 }

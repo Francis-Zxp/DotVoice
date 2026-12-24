@@ -9,7 +9,9 @@ export type View = 'hidden' | 'chip' | 'live' | 'note';
 /* elevated: an administrator window dropped a click / scroll (said once per window);
    kept: the typed text did not arrive and is kept (chip text '<copied|>:<reason>': 'copied' =
    on the clipboard; reason 'elevated' = an administrator window, 'partial' / 'refused' = Windows
-   refused the keystrokes, 'moved' = another window came to the front after the start).
+   refused the keystrokes, 'moved' / 'switched' = another window came to the front before / while it
+   was typed, 'interrupted' = the recognition broke off).
+   saved: chip text 'interrupted' = only what was heard before the recognition broke off.
    test: a setup-wizard test recording ended - nothing was typed, the wizard shows the text.
    failed: a built-in engine could not finish this one recording (chip text = why); the pen
    stays ready, so this is no connection error.
@@ -55,6 +57,7 @@ export interface Model {
   source: LiveSource | null; // who wrote the live text
   final: boolean;        // text is the final result
   savedAt: number | null;
+  interrupted?: boolean;      // the recognition broke off: the note is only what was heard by then
   envelope?: number[];        // bounded result waveform, shared with newly attached screens
   external?: string;         // the hotkey bridge handed the session to this app (it typed the text)
   done: boolean;
@@ -99,7 +102,7 @@ export type Event =
   | { type: 'failed'; message: string }
   | { type: 'elevated' }
   | { type: 'partial'; text: string; source?: string }
-  | { type: 'result'; destination: Mode; text: string; at: number; skipped?: boolean; empty?: boolean; noteError?: boolean; envelope?: number[]; external?: string; notTyped?: string; copied?: boolean }
+  | { type: 'result'; destination: Mode; text: string; at: number; skipped?: boolean; empty?: boolean; noteError?: boolean; envelope?: number[]; external?: string; notTyped?: string; copied?: boolean; interrupted?: boolean }
   /* A press that started nothing; quiet: someone is recording (the core played no sound). */
   | { type: 'refusal'; reason: string; title: string; hint: string; pen?: string; latched?: boolean; quiet?: boolean }
   | { type: 'latch'; kind: 'reminder' | 'off'; title: string; hint?: string; pen?: string }
@@ -261,7 +264,7 @@ export function reduce(model: Model, event: Event): Model {
         if (fresh) {
           const wait = model.view === 'chip' && model.chip?.kind === 'wait' && model.timer ? { key: model.chip.key ?? '', count: model.chip.count ?? 1 } : null;
           next = { ...next, session: model.session + 1, text: '', source: null, final: false, done: false, savedAt: null, sessionMode, startedAt: null, stoppedAt: null,
-            whisper: false, envelope: undefined, external: undefined, mic: null, tail: false, unheard: false, ownerLabel: '', modeLater: null,
+            whisper: false, envelope: undefined, external: undefined, interrupted: false, mic: null, tail: false, unheard: false, ownerLabel: '', modeLater: null,
             lastWait: phase === 'starting' ? wait : null, pinned: sessionMode === 'notes' && model.pinned, dismissed: false };
         }
         // Whisper is a property of the session: a later event may confirm it; an omitted flag keeps it.
@@ -399,14 +402,15 @@ export function reduce(model: Model, event: Event): Model {
       if (event.noteError && event.destination === 'notes') {
         return chip({ ...model, done: true, pinned: false, text: event.text, final: true, savedAt: null }, 'unsaved', 'notes', false, '', 4200);
       }
-      const next = { ...model, done: true, text: event.text, final: true, savedAt: event.at, envelope: bucketEnvelope(event.envelope), external: event.external };
+      const next = { ...model, done: true, text: event.text, final: true, savedAt: event.at, envelope: bucketEnvelope(event.envelope), external: event.external,
+        interrupted: !!event.interrupted };
       if (event.notTyped && event.destination !== 'notes') {
         // Never "已输入到光标处": the text did not arrive. It is kept (clipboard, main window).
         // Chip text '<copied|>:<reason>' (reason: the result's not_typed, e.g. 'elevated').
         return chip({ ...next, blockedLater: false }, 'kept', model.mode, false, (event.copied ? 'copied' : '') + ':' + event.notTyped, 6000);
       }
       if (event.destination === 'notes') {
-        if (model.view !== 'note') return chip(next, 'saved', 'notes', false, '', 1600);
+        if (model.view !== 'note') return savedChip(next, 1600);
         return model.pinned ? still(next) : arm(next, model.linger * 1000, 'collapse');
       }
       return model.view === 'hidden' ? next : arm({ ...next, view: 'live' }, 1600, 'hide');
@@ -414,7 +418,7 @@ export function reduce(model: Model, event: Event): Model {
     case 'timeout': {
       if (event.token !== model.token || !model.timer) return model;
       if (model.pinned && model.view === 'note') return still(model);
-      if (model.timer.then === 'collapse') return chip(model, 'saved', 'notes', false, '', 1300);
+      if (model.timer.then === 'collapse') return savedChip(model, 1300);
       // What waited for the outcome to go: an administrator window, the deferred switch, a Baseus light.
       if (model.blockedLater) return chip({ ...model, blockedLater: false }, 'elevated', model.mode, false, '', 5200);
       if (model.modeLater) return chip({ ...model, modeLater: null }, 'mode', model.modeLater, false, '', model.modeLater === 'notes' ? 3200 : 1800);
@@ -438,6 +442,11 @@ export function reduce(model: Model, event: Event): Model {
       if (model.done && model.blockedLater) return chip({ ...model, pinned: false, dismissed: true, blockedLater: false }, 'elevated', model.mode, false, '', 5200);
       return free({ ...model, pinned: false, dismissed: true });
   }
+}
+
+/** The note is saved; one whose recognition broke off says so, and stays long enough to be read. */
+function savedChip(model: Model, ms: number) {
+  return chip(model, 'saved', 'notes', false, model.interrupted ? 'interrupted' : '', model.interrupted ? 4200 : ms);
 }
 
 export function isBusy(phase: Phase) {

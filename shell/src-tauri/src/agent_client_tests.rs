@@ -225,7 +225,7 @@ fn local_url_policy_matches_the_core_help_whitelist_and_rejects_other_targets() 
     let start = source.find("HELP_URLS = (").unwrap();
     let list = &source[start..source[start..].find("\n)").unwrap() + start];
     let help = list.lines().skip(1).map(|line| line.trim().trim_matches(',').trim_matches('\'')).collect::<Vec<_>>();
-    assert_eq!(help.len(), 4, "a changed core whitelist requires a matching UI policy review");
+    assert_eq!(help.len(), 5, "a changed core whitelist requires a matching UI policy review");
     for url in help { assert!(allowed_url(url), "the ordinary UI must open the core's help page {url}"); }
     for url in ["https://github.com/", "https://github.com/example/project/releases/tag/v1"] { assert!(allowed_url(url)); }
     for url in ["http://github.com/example", "https://github.com.evil.example/", "https://github.com@evil.example/", "file:///C:/Windows", "javascript:alert(1)", "https://console.volcengine.com/other", "https://example.com/"] {

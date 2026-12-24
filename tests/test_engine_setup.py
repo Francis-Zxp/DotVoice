@@ -243,9 +243,10 @@ class EngineConstructionTests(TempCase):
         self.assertTrue((self.base / 'runtime' / 'secrets.json').exists())
 
     def test_bailian_and_the_hotkey_bridge(self):
-        self.write_prefs({'engine': {'kind': 'dashscope', 'dashscope': {'model': 'paraformer-realtime-v2', 'region': 'intl'}}})
+        # (Paraformer is Beijing-only: Singapore is tested with Fun-ASR.)
+        self.write_prefs({'engine': {'kind': 'dashscope', 'dashscope': {'model': 'fun-asr-realtime-2026-02-28', 'region': 'intl'}}})
         core = self.core()
-        self.assertEqual(core.controller.backend.asr.model_name(), 'paraformer-realtime-v2')
+        self.assertEqual(core.controller.backend.asr.model_name(), 'fun-asr-realtime-2026-02-28')
         self.assertEqual(core.controller.backend.asr.region, 'intl')
         self.assertEqual(core.engine_view()['label'], '阿里云百炼')
         core.close()

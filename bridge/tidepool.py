@@ -9,6 +9,7 @@ import ntpath
 import os
 from pathlib import Path
 import re
+import socket
 import subprocess
 import time
 import urllib.error
@@ -17,27 +18,60 @@ import urllib.request
 from datetime import datetime, timezone
 
 
-def powershell_exe():
-    """Windows PowerShell by full path, from the system directory Windows reports: the core can
-    run elevated, and CreateProcess looks for a bare 'powershell.exe' in the program's own folder
-    and the current folder before System32 (folders a non-elevated process may write to)."""
+def system_folder():
+    """Windows' own folder of programs, as Windows reports it: the core can run elevated, and a bare
+    name is looked for in the program's own folder and the current folder before System32 (folders
+    a non-elevated process may write to)."""
     buffer = ctypes.create_unicode_buffer(260)
     length = ctypes.windll.kernel32.GetSystemDirectoryW(buffer, len(buffer))
     if not 0 < length < len(buffer):
         length = ctypes.windll.kernel32.GetWindowsDirectoryW(buffer, len(buffer))
         if not 0 < length < len(buffer):
             raise OSError("无法确定 Windows 系统目录")
-        system = ntpath.join(buffer.value, "System32")
-    else:
-        system = buffer.value
-    return ntpath.join(system, "WindowsPowerShell", "v1.0", "powershell.exe")
+        return ntpath.join(buffer.value, "System32")
+    return buffer.value
+
+
+def powershell_exe():
+    """Windows PowerShell by full path (system_folder)."""
+    return ntpath.join(system_folder(), "WindowsPowerShell", "v1.0", "powershell.exe")
+
+
+UDP_TABLES = ((socket.AF_INET, 12, 4), (socket.AF_INET6, 28, 20))  # (family, size of a row, its port's offset)
+
+
+def udp_port_taken(port):
+    """Whether any process has this UDP port, from Windows' own table (well under a millisecond)."""
+    read = ctypes.WinDLL(ntpath.join(system_folder(), "iphlpapi.dll")).GetExtendedUdpTable
+    for family, row, offset in UDP_TABLES:
+        size, table = ctypes.c_ulong(0), None
+        for _ in range(5):  # it may grow between the two calls
+            result = read(table, ctypes.byref(size), False, int(family), 1, 0)  # 1: UDP_TABLE_OWNER_PID
+            if result != 122:  # ERROR_INSUFFICIENT_BUFFER
+                break
+            table = ctypes.create_string_buffer(size.value)
+        if result:
+            raise OSError(result, "GetExtendedUdpTable")
+        data = table.raw if table is not None else b"\0" * 4
+        for i in range(int.from_bytes(data[:4], "little")):
+            at = 4 + i * row + offset
+            if int.from_bytes(data[at:at + 2], "big") == port:
+                return True
+    return False
 
 
 def probe_udp_owner(port):
-    """Read Windows UDP ownership; hidden subprocess, no changes to the owner."""
+    """Read Windows UDP ownership; no changes to the owner. A hidden PowerShell (two seconds of
+    work) says whose the port is - started only while somebody has it: a receiver that is not
+    running is asked for again and again."""
     port = int(port)
     if not 1 <= port <= 65535:
         raise ValueError("Tidepool UDP 端口无效")
+    try:
+        if not udp_port_taken(port):
+            return []
+    except OSError:
+        pass  # PowerShell can tell as well
     script = (
         "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new(); "
         f"$items=@(Get-NetUDPEndpoint -ErrorAction Stop | Where-Object LocalPort -eq {port} | "
@@ -56,6 +90,15 @@ def probe_udp_owner(port):
 
 
 UPDATE_REQUIRED = "Tidepool 控制接口不可用；需要更新并启用接收器控制 API"
+UNREACHABLE = "暂时连不上 Tidepool 接收器的控制接口，请稍后重试"
+
+
+def _needs_update(cause):
+    """A missing or incompatible control API (the receiver needs the update), as opposed to a
+    connection refused, timed out or met by a receiver that just restarted (temporary)."""
+    return isinstance(cause, (FileNotFoundError, KeyError)) or (
+        isinstance(cause, urllib.error.HTTPError) and cause.code == 404) or (
+        isinstance(cause, ValueError) and str(cause) in ("invalid endpoint", "unsuccessful response"))
 # A resume while the receiver has not confirmed (or failed) the cancel of its last session. The
 # steps name the device page's own buttons: “恢复收音” and “暂停收音”, both always shown there.
 CANCEL_UNCONFIRMED = "Tidepool 仍在确认上一次取消；请稍后再点“恢复收音”，若一直如此，请先点“暂停收音”，再点“恢复收音”"
@@ -155,7 +198,7 @@ class TidepoolAdapter:
                 exc.close()
             raise TidepoolRefused(refusal_message(exc.code, error), exc.code, error) from exc
         except (OSError, ValueError, KeyError, TypeError) as exc:
-            raise RuntimeError(UPDATE_REQUIRED) from exc
+            raise RuntimeError(UPDATE_REQUIRED if _needs_update(exc) else UNREACHABLE) from exc
 
     def snapshot(self):
         receiver = self.root / "receiver" / "tidepool_receiver.py"
@@ -196,10 +239,7 @@ class TidepoolAdapter:
         except RuntimeError as exc:
             # Only a missing or incompatible API needs the receiver update; a refused or
             # timed-out connection, or a receiver that just restarted, is temporary.
-            cause = exc.__cause__
-            legacy = isinstance(cause, (FileNotFoundError, KeyError)) or (
-                isinstance(cause, urllib.error.HTTPError) and cause.code == 404) or (
-                isinstance(cause, ValueError) and str(cause) in ("invalid endpoint", "unsuccessful response"))
+            legacy = _needs_update(exc.__cause__)
             result["api_upgrade_required"] = legacy
             result["message"] = ("现有接收器需更新并启用控制 API；目前仅可查看进程，不能控制设备" if legacy
                                  else "暂时连不上 Tidepool 接收器的控制接口，稍后自动重试")
@@ -244,6 +284,12 @@ class TidepoolAdapter:
         result = self.request("POST", "/v1/control", {"action": action})
         if not result.get("ok"):
             raise RuntimeError("Tidepool 未确认控制操作")
+        prior = (before.get("receiver_pid"), before.get("cancel_generation"))
+        claimed = action == "pause" and temporary and (before.get("enabled") is True or self.presenter_pause == prior)
+        if claimed:
+            # Ours from the moment the receiver accepted it: should the confirmation below fail
+            # (the connection drops), restore_presenter_pause still knows to resume it later.
+            self.presenter_pause = (before.get("receiver_pid"), result.get("cancel_generation"))
         if action in ("pause", "cancel"):
             until = time.monotonic() + 15
             while time.monotonic() < until:
@@ -253,10 +299,8 @@ class TidepoolAdapter:
                 if (state.get("cancel_generation") == result.get("cancel_generation")
                         and state.get("cancel_pending") is False
                         and (action != "pause" or state.get("enabled") is False)):
-                    if action == "pause" and temporary:
-                        prior = (before.get("receiver_pid"), before.get("cancel_generation"))
-                        if before.get("enabled") is True or self.presenter_pause == prior:
-                            self.presenter_pause = (state.get("receiver_pid"), state.get("cancel_generation"))
+                    if claimed:
+                        self.presenter_pause = (state.get("receiver_pid"), state.get("cancel_generation"))
                     return {"ok": True, "action": action, "enabled": state.get("enabled"), "cancel_pending": False}
                 time.sleep(0.1)
             raise RuntimeError("Tidepool 取消会话超时；保持暂停，未启动其它录音设备")
@@ -283,8 +327,9 @@ class TidepoolAdapter:
             return False  # cannot tell yet: the marker stays for the next try
         if (owner[0] is not None and owner[1] is not None
                 and owner == (state.get("receiver_pid"), state.get("cancel_generation"))
-                and state.get("enabled") is False and state.get("cancel_pending") is False
-                and not state.get("cancel_error")):
+                and state.get("enabled") is False and not state.get("cancel_error")):
+            if state.get("cancel_pending") is not False:
+                return False  # still ours, still cancelling its last session: the marker stays for the next try
             self.control("resume", temporary=True)  # raises: the marker stays for the next try
             self.presenter_pause = None
             return True

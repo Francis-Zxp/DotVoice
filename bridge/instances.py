@@ -11,8 +11,10 @@ same USB composite device node, e.g. (measured 2026-10-07 on the BS-OH085):
 
 The receiver has no USB serial number, so Windows derives that last instance
 id from the USB port: one receiver is one identity per port. When the tree
-cannot be read, everything falls back to one instance per model, which is
-exactly the single-receiver behaviour of earlier versions.
+cannot be read, everything falls back to one instance per model (its stand-in),
+which is exactly the single-receiver behaviour of earlier versions. A pen just
+plugged in may need that for a moment only: once it can be placed, the stand-in
+gives it everything it had (_settle).
 """
 import hashlib
 import json
@@ -27,7 +29,7 @@ MODEL_LABELS = {'baseus': 'BS-OH085', 'pv60': 'PV60'}
 IDENTITIES = {model: profile['identity'] for model, profile in PROFILES.items()}
 MAX_KNOWN = 16          # absent receivers kept for their names; oldest dropped first
 LABEL_MAX = 24
-RETRY_UNMAPPED = 5.0    # a node that is still starting is looked up again later
+RETRY_UNMAPPED = 1.0    # a node that is still starting is looked up again later
 READ_RETRY = .25        # another program (antivirus, backup) briefly holding instances.json
 BATTERY_REFRESH = 60.0  # s: an unchanged percentage still moves its report time ("x 分钟前上报") this often
 _CONTROL = re.compile(r'[\x00-\x1f\x7f]')
@@ -190,6 +192,14 @@ def fallback_id(model):
     return instance_id(model, 'fallback:' + IDENTITIES[model])
 
 
+STAND_INS = frozenset(fallback_id(model) for model in MODEL_LABELS)
+
+
+def told_apart(rid):
+    """`rid`, but None for a stand-in: the usage ledger must not take it for one more pen."""
+    return None if rid in STAND_INS else rid
+
+
 def _clean_label(label):
     if not isinstance(label, str):
         raise ValueError('名称必须是文字')
@@ -215,6 +225,7 @@ class InstanceRegistry:
         # Baseus pens whose microphone latch a refused press left on (the LED blinks): the
         # device list shows it until the pen reports its microphone off (memory only).
         self.latched = set()
+        self.placed = {}      # a stand-in settled since -> the receiver it was (follow)
         self.warning = ''
         self._load()
         self.notice = self.warning  # about the file itself: stays for the session
@@ -279,13 +290,18 @@ class InstanceRegistry:
                 continue
             old['label'] = record['label'] or old['label']
             old['parent'] = record['parent'] or old['parent']
-            old['last_seen'] = max(old['last_seen'], record['last_seen'])
-            if record['last_used'] is not None and record['last_used'] > (old['last_used'] or 0):
-                old['last_used'] = record['last_used']
-            if record['battery'] and (old['battery'] is None
-                                      or record['battery']['reported_at'] >= old['battery']['reported_at']):
-                old['battery'] = record['battery']
+            self._absorb(old, record)
         self._prune(set())
+
+    @staticmethod
+    def _absorb(old, record):
+        """What another record of the same receiver knows newer: its sight, use and battery."""
+        old['last_seen'] = max(old['last_seen'], record['last_seen'])
+        if record['last_used'] is not None and record['last_used'] > (old['last_used'] or 0):
+            old['last_used'] = record['last_used']
+        if record['battery'] and (old['battery'] is None
+                                  or record['battery']['reported_at'] >= old['battery']['reported_at']):
+            old['battery'] = record['battery']
 
     def _write(self):
         with self.lock:
@@ -320,6 +336,69 @@ class InstanceRegistry:
             self.paths.clear()
         self.paths[upper] = (model, parent, now + RETRY_UNMAPPED)
         return model, parent
+
+    def _finishing(self, model, path):
+        """Lock held: this path's pen records under its model's stand-in. Placed meanwhile or not,
+        it stays that to the end: the ⑥ let go must be the one that was pressed."""
+        rid = fallback_id(model)
+        return rid == self.active and str(path or '').upper() in self.present.get(rid, ())
+
+    def _settle(self, model, placed):
+        """Lock held. `placed`: id -> (parent, paths) of receivers the USB tree can place. The model's
+        stand-in was one of them all along: that one takes its number, name, battery and use over,
+        and no second pen is left in the list. True when there was one to settle."""
+        rid = fallback_id(model)
+        record = self.known.get(rid)
+        if record is None or rid == self.active:
+            return False
+        listed = self.present.get(rid)
+        if listed:
+            mine = [i for i, (_, paths) in placed.items() if paths & listed]
+            if not mine:
+                return False  # another pen; the stand-in's own one still waits
+        else:
+            # Not plugged in as that any more (or left by a version that kept both): it is the pen
+            # never seen before, or the only one there is.
+            others = [r['id'] for r in self.known.values() if r['model'] == model and r['id'] != rid]
+            mine = [i for i in placed if i not in self.known] or (others if len(others) == 1 else [])
+            if not mine and record['label']:
+                return False  # one of several, and nobody can say which: the name is kept
+        del self.known[rid]
+        self.present.pop(rid, None)
+        self.placed.pop(rid, None)
+        if mine:
+            self.placed[rid] = mine[0]
+            real = self.known.get(mine[0])
+            if real is None:
+                self.known[mine[0]] = {**record, 'id': mine[0], 'parent': placed[mine[0]][0]}
+            else:
+                real['seq'] = min(real['seq'], record['seq'])
+                real['label'] = real['label'] or record['label']
+                self._absorb(real, record)
+            if rid in self.latched:
+                self.latched.add(mine[0])
+        self.latched.discard(rid)
+        return True
+
+    def follow(self, rid):
+        """The id this receiver goes by now: a stand-in's own one, once its pen has been placed. What
+        is remembered elsewhere under the id a pen had (a latch left on, a low-battery cue) stays its."""
+        with self.lock:
+            return rid if rid in self.known else self.placed.get(rid, rid)
+
+    def _stand_in(self, model, groups, unmapped):
+        """Lock held: a scan's `groups` (id -> (model, parent, paths)) get the model's stand-in while
+        its pen cannot be placed: nothing of this model can, or it was listed so before. True when
+        the stand-in was settled."""
+        rid = fallback_id(model)
+        if rid == self.active:  # _finishing: placed after its recording
+            for i in [i for i, group in groups.items() if group[0] == model and group[2] & self.present.get(rid, set())]:
+                unmapped = unmapped | groups.pop(i)[2]
+        placed = {i: groups[i][1:] for _, i in sorted((group[1], i) for i, group in groups.items() if group[0] == model)}
+        settled = bool(placed) and self._settle(model, placed)
+        if unmapped and (not placed or unmapped & self.present.get(rid, set())):
+            groups[rid] = (model, None, unmapped)
+        return settled
 
     def _create(self, rid, model, parent, present):
         """`present` maps every receiver id present now (including `rid`) to its model."""
@@ -359,11 +438,10 @@ class InstanceRegistry:
                 groups.setdefault(instance_id(model, parent), (model, parent, set()))[2].add(path.upper())
             else:
                 unmapped.setdefault(model, set()).add(path.upper())
-        for model, paths in unmapped.items():
-            if not any(m == model for m, _, _ in groups.values()):
-                groups[fallback_id(model)] = (model, None, paths)
         with self.lock:
             changed = False
+            for model in MODEL_LABELS:
+                changed = self._stand_in(model, groups, unmapped.get(model, set())) or changed
             ids = set(groups)
             models = {rid: group[0] for rid, group in groups.items()}
             # Receivers found in one scan are numbered by their USB location.
@@ -395,21 +473,20 @@ class InstanceRegistry:
         if not model:
             return None, False
         with self.lock:
-            if parent:
+            settled = False
+            if parent and not self._finishing(model, path):
                 rid = instance_id(model, parent)
+                settled = self._settle(model, {rid: (parent, {str(path).upper()})})
             else:
-                here = [i for i in self.present if self.known.get(i, {}).get('model') == model]
-                if len(here) == 1:
-                    return here[0], False
-                if here:
-                    return None, False  # several receivers and this one is unreadable
+                if any(self.known.get(i, {}).get('model') == model for i in self.present):
+                    return self._listed(model, path), False
                 rid = fallback_id(model)
-            if rid in self.present:
+            if rid in self.present and not settled:
                 return rid, False
             if rid not in self.known:
                 models = {i: self.known[i]['model'] for i in self.present if i in self.known}
                 self._create(rid, model, parent, {**models, rid: model})
-            self.present[rid] = {str(path).upper()}
+            self.present.setdefault(rid, set()).add(str(path).upper())
             self.known[rid]['last_seen'] = self.clock()
         self.save()
         return rid, True
@@ -419,10 +496,16 @@ class InstanceRegistry:
         if not model:
             return None
         with self.lock:
-            if parent:
-                return instance_id(model, parent)
-            here = [i for i in self.present if self.known.get(i, {}).get('model') == model]
-            return here[0] if len(here) == 1 else None
+            return instance_id(model, parent) if parent and not self._finishing(model, path) else self._listed(model, path)
+
+    def _listed(self, model, path):
+        """Lock held: the present receiver of this model that this path was listed with. The USB
+        tree cannot place the path (its node still starts, or the tree cannot be read at all): one
+        never listed may be another receiver just plugged in, and its keys must not act as this
+        pen's."""
+        path = str(path or '').upper()
+        return next((i for i, paths in self.present.items()
+                     if path in paths and self.known.get(i, {}).get('model') == model), None)
 
     def target(self, rid):
         """What the audio side needs to open this receiver's own microphone."""
@@ -448,6 +531,11 @@ class InstanceRegistry:
         with self.lock:
             here = [self.known[i] for i in self.present if i in self.known and self.known[i]['model'] == model]
             return min(here, key=lambda r: r['seq'])['id'] if here else None
+
+    def knows(self, model):
+        """A receiver of this model is, or was, plugged in here."""
+        with self.lock:
+            return any(record['model'] == model for record in self.known.values())
 
     def present_count(self, model):
         with self.lock:

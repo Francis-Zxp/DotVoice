@@ -79,7 +79,7 @@ const snapshot = (phase: string, mode = 'input') => ({ destination: mode, pendin
   prefs: { overlay: { enabled: true, on_switch: true, linger_seconds: 30 }, appearance: {} } });
 
 describe('capsule snapshot recovery', () => {
-  it('does not replace a current ready with core_ready after a timeout, and retries', async () => {
+  it('a timed-out snapshot changes nothing once a ready has come', async () => {
     vi.useFakeTimers();
     vi.stubGlobal('window', { setTimeout, clearTimeout });
     let reject!: (error: Error) => void, attempts = 0;
@@ -91,13 +91,14 @@ describe('capsule snapshot recovery', () => {
     bus.layout!();
     await settle();
     for (const handler of bus.core) handler('ready', snapshot('recording', 'notes'));
+    // 0.14.12: the request went to the core before this one. It used to turn the running recording
+    // into 连接异常 until the next poll.
     reject(new Error('点声核心响应超时'));
-    const failed = await settle();
+    expect(await settle()).toMatchObject({ phase: 'recording', mode: 'notes', view: 'note', text: '当前文字', chip: null });
     expect(bus.ready).not.toHaveBeenCalled();
-    expect(failed).toMatchObject({ phase: 'error', mode: 'notes', text: '当前文字', chip: { kind: 'error', text: '点声核心连接异常，正在重试…' } });
-    await vi.advanceTimersByTimeAsync(1000);
+    await vi.advanceTimersByTimeAsync(3000);
     expect(await settle()).toMatchObject({ phase: 'recording', mode: 'notes', view: 'note', text: '当前文字' });
-    expect(attempts).toBe(2);
+    expect(attempts).toBe(1);
   });
 
   it('uses a startup cache once but continues retrying until a current snapshot arrives', async () => {

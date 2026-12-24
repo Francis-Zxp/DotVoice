@@ -36,18 +36,29 @@ NOTICE = f'该窗口以管理员权限运行，系统拦截了点声的模拟点
 NOTICE_NO_ADMIN = '该窗口以管理员权限运行，系统拦截了点声的模拟点击/输入；当前 Windows 账户不是管理员，无法兼容'
 
 
-def kept_message(copied, can_elevate=True, reason='elevated'):
+def kept_message(copied, can_elevate=True, reason='elevated', why=''):
     """Text that did not reach the window is kept: what the user is told. reason is the
     result's not_typed: 'elevated' (an administrator window), 'partial' or 'refused'
-    (Windows refused some or all keystrokes: lock screen, UAC prompt)."""
-    if reason == 'partial':   # the clipboard holds the full text: pasting it as is would repeat the start
+    (Windows refused some or all keystrokes: lock screen, UAC prompt), 'moved' or 'switched'
+    (another window came to the front before, or while, the text was typed), 'own' (DotVoice's
+    own window was in front: nothing is typed into it), or 'interrupted' (the recognition broke
+    off, `why` the engine says; half a sentence is not typed)."""
+    if reason == 'interrupted':
+        where = ('已识别的部分已复制到剪贴板，按 Ctrl+V 粘贴' if copied
+                 else '剪贴板被占用，已识别的部分保留在点声主窗口的本次结果里')
+        return f'{why or "识别中断"}；文字没有输入。{where}。'
+    if reason in ('partial', 'switched'):   # the clipboard holds the full text: pasting it as is would repeat the start
         where = ('全文已复制到剪贴板：请先删掉已输入的部分，再按 Ctrl+V 粘贴' if copied
                  else '剪贴板被占用，全文保留在点声主窗口的本次结果里')
+        if reason == 'switched':
+            return f'只输入了一部分：输入到一半时切换了窗口，为免输入到别的窗口，后面的没有再输入。{where}。'
         return f'部分文字没能输入：系统中途拒绝了点声的模拟输入（可能是锁屏或 UAC 提示）。{where}。'
     where = ('文字已复制到剪贴板，按 Ctrl+V 粘贴' if copied
              else '剪贴板被占用，文字保留在点声主窗口的本次结果里')
     if reason == 'moved':
-        return f'文字没有输入：开始说话时的窗口已经切走，为免输入到别的窗口。{where}。'
+        return f'文字没有输入：原来的窗口已经切走，为免输入到别的窗口。{where}。'
+    if reason == 'own':
+        return f'文字没有输入：最前面是点声自己的窗口，点声不会往里面输入。{where}。'
     if reason != 'elevated':
         return f'文字没能输入：系统拒绝了点声的模拟输入（可能是锁屏或 UAC 提示）。{where}。'
     fix = f'在 {SETTING} 开启后可直接输入' if can_elevate else '当前 Windows 账户不是管理员，无法兼容'
@@ -267,10 +278,13 @@ class UipiWatch:
     def guard_typer(self, typer):
         """Wrap a text typer (bridge.fast_insert.type_text): it still types, but raises
         ElevatedTarget when the text went to an elevated window (dropped by Windows)."""
-        def typed(text):
+        from .fast_insert import takes_keep
+        options = takes_keep(typer)
+
+        def typed(text, keep=None):
             info = self.blocked('type')
             try:
-                typer(text)
+                typer(text, keep=keep) if options else typer(text)
             except OSError as error:
                 if info is not None and not isinstance(error, ElevatedTarget):
                     raise ElevatedTarget(info) from error

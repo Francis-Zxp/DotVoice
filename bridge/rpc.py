@@ -10,7 +10,10 @@ import inspect
 import json
 import threading
 
-MAX_LINE = 1 << 20
+MAX_LINE = 1 << 20   # both ways: the shell (core_client.rs) and the administrator pipe drop longer lines
+# What the core writes stays below it, with room for the administrator agent's re-encoding.
+MAX_OUTPUT = MAX_LINE - (64 << 10)
+TOO_LARGE = '内容过大（超过 1 MB），未能返回'
 
 
 class RpcServer:
@@ -24,6 +27,14 @@ class RpcServer:
     def _write(self, message):
         line = json.dumps(message, ensure_ascii=False, separators=(',', ':'), default=str)
         data = line.encode('utf-8') + b'\n'
+        if len(data) > MAX_OUTPUT:
+            # The shell would take the over-long line for a broken core and restart it, and the next
+            # start would ask again. A reply becomes an error its caller shows; an event a notice.
+            if 'id' in message:
+                fallback = {'id': message['id'], 'error': TOO_LARGE}
+            else:
+                fallback = {'event': 'notice', 'data': '有一条消息过大（超过 1 MB），未能显示'}
+            data = json.dumps(fallback, ensure_ascii=False, separators=(',', ':')).encode('utf-8') + b'\n'
         with self.write_lock:
             if self.stopped.is_set():
                 return

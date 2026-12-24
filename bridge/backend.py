@@ -16,6 +16,8 @@ from urllib.parse import urlparse
 import uuid
 import websocket
 
+from .openless_store import OpenLessStore
+
 # OpenLess quit, crashed or restarted (e.g. for an update) without closing the socket cleanly.
 LOST = 'OpenLess 连接中断（可能已退出或重启）；不会重放本段音频'
 UNKNOWN_REPLY = 'OpenLess 返回了无法识别的数据，此版本可能需要更新协议适配'
@@ -111,8 +113,10 @@ class OpenLessBackend(VoiceBackend):
         if parsed.scheme != "wss" or parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
             raise ValueError("OpenLess 地址必须是本机 wss 连接")
         self.url = url
+        # OpenLess's settings: its database beside this file (OpenLess 2.0.5+), else the file itself.
         self.preferences_file = Path(preferences_file or Path(os.environ.get('APPDATA', '')) /
                                      'OpenLess' / 'preferences.json')
+        self._store = None
         self.follow_local_port = url == 'wss://127.0.0.1:8443/ws'
         self.pin_file = Path(pin_file or Path(os.environ.get("APPDATA", "")) /
                              "com.openless.app" / "remote-input-pin.txt")
@@ -128,32 +132,56 @@ class OpenLessBackend(VoiceBackend):
         self.reopen = False         # the socket was closed on purpose after a session OpenLess ended
         self.foreground = None      # () -> (hwnd, pid); None: bridge.elevation.foreground_window
         self.local_window = None    # the window this session's result may be typed into ('type')
+        self.revoked = False        # cancelled: DotVoice types nothing of this session any more
+
+    @property
+    def store(self):
+        """OpenLess's settings (bridge.openless_store), following preferences_file."""
+        path = Path(self.preferences_file)
+        store = self._store
+        if store is None or store.preferences_file != path:
+            store = self._store = OpenLessStore(path.parent, preferences_file=path)
+        return store
 
     def endpoint(self):
         """Re-read the local app's port on every reconnect; never scan the LAN."""
-        if self.follow_local_port and self.preferences_file.exists():
-            try:
-                prefs = json.loads(self.preferences_file.read_text(encoding='utf-8-sig'))
-            except (OSError, ValueError):
-                raise RuntimeError('无法读取 OpenLess 远程输入配置，请在 OpenLess 中检查设置') from None
-            if prefs.get('remoteInputEnabled') is False:
-                raise RuntimeError('OpenLess 的远程输入已关闭，请在其设置中开启')
-            port = prefs.get('remoteInputPort', 8443)
-            if type(port) is not int or not 1 <= port <= 65535:
-                raise RuntimeError('OpenLess 远程输入端口无效')
-            return f'wss://127.0.0.1:{port}/ws'
-        return self.url
+        if not self.follow_local_port:
+            return self.url
+        try:
+            prefs = self.store.preferences()
+        except ValueError:
+            raise RuntimeError('无法读取 OpenLess 远程输入配置，请在 OpenLess 中检查设置') from None
+        if prefs is None:
+            return self.url
+        if prefs.get('remoteInputEnabled') is False:
+            raise RuntimeError('OpenLess 的远程输入已关闭，请在其设置中开启')
+        port = prefs.get('remoteInputPort', 8443)
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise RuntimeError('OpenLess 远程输入端口无效')
+        return f'wss://127.0.0.1:{port}/ws'
 
-    def connect(self):
-        if self.ws:
-            return
-        endpoint = self.endpoint()
+    def _pin(self):
         try:
             pin = self.pin_file.read_text(encoding="utf-8-sig").strip()
         except OSError:
             raise RuntimeError('未找到 OpenLess 配对信息，请先启动 OpenLess 并开启远程输入') from None
         if not re.fullmatch(r"\d{6}", pin):
             raise RuntimeError("OpenLess 配对信息无效，请检查远程输入设置")
+        return pin
+
+    def preflight(self):
+        """What connect() would refuse for the settings alone, without opening anything: remote input
+        switched off, an unusable port, no pairing. Asked while no pen is plugged in (Controller._arm):
+        OpenLess is connected only once there is something to record with."""
+        if not self.ws:
+            self.endpoint()
+            self._pin()
+
+    def connect(self):
+        if self.ws:
+            return
+        endpoint = self.endpoint()
+        pin = self._pin()
         # OpenLess uses a per-installation self-signed certificate. This exception
         # is restricted above to loopback; the pairing PIN is never logged.
         try:
@@ -196,19 +224,32 @@ class OpenLessBackend(VoiceBackend):
 
     def _log_failure(self, exc, endpoint):
         """The technical reason behind 暂不可达, to stderr (the shell keeps it as core.log) - once
-        per distinct reason, as the reconnect retries every few seconds. Never the PIN."""
+        per distinct reason, as the reconnect retries every few seconds. Never the PIN, nor a proxy's
+        address (it may carry a password)."""
         reason = f'{type(exc).__name__}: {exc}'
-        if reason != getattr(self, '_last_failure', None):
-            self._last_failure = reason
+        if self._first(reason):
             # The TLS-related settings this process actually sees (an inherited SSLKEYLOGFILE in a
             # missing folder fails every handshake) and where in the stack it failed.
             env = {name: os.environ[name] for name in ('SSLKEYLOGFILE', 'SSL_CERT_FILE', 'SSL_CERT_DIR',
-                   'OPENSSL_CONF', 'WEBSOCKET_CLIENT_CA_BUNDLE', 'HTTPS_PROXY', 'https_proxy', 'ALL_PROXY')
-                   if name in os.environ}
+                   'OPENSSL_CONF', 'WEBSOCKET_CLIENT_CA_BUNDLE') if name in os.environ}
+            env.update({name: '(set)' for name in ('HTTPS_PROXY', 'https_proxy', 'ALL_PROXY') if os.environ.get(name)})
             where = ' <- '.join(f'{Path(frame.filename).name}:{frame.lineno} {frame.name}'
                                 for frame in reversed(traceback.extract_tb(exc.__traceback__)[-4:]))
-            print(f'[openless] connect to {endpoint} failed: {reason} | at {where} | env {env}',
+            try:   # host and port only: a configured address may carry a login
+                url = urlparse(endpoint)
+                peer = f'{url.hostname}:{url.port or 443}'
+            except ValueError:
+                peer = 'the configured address'
+            print(f'[openless] connect to {peer} failed: {reason} | at {where} | env {env}',
                   file=sys.stderr, flush=True)
+
+    def _first(self, reason):
+        """Whether this reason was not logged yet (two that take turns are still said once each)."""
+        logged = self.__dict__.setdefault('_logged', set())
+        if reason in logged or len(logged) >= 50:
+            return False
+        logged.add(reason)
+        return True
 
     def _send(self, kind):
         if not self.ws:
@@ -223,7 +264,13 @@ class OpenLessBackend(VoiceBackend):
         except (websocket.WebSocketException, OSError):
             raise RuntimeError(LOST) from None
 
+    def revoke(self):
+        """Any thread, with the user's cancel: a result DotVoice types itself stops here, even
+        before the controller's thread gets to cancel()."""
+        self.revoked = True
+
     def start(self):
+        self.revoked = False
         for attempt in (1, 2):
             self.connect()
             if self.session_id:
@@ -286,8 +333,7 @@ class OpenLessBackend(VoiceBackend):
 
     def _log_refusal(self, reason):
         """OpenLess's own reason for a refused start, to stderr (core.log) once per distinct reason."""
-        if reason != getattr(self, '_last_refusal', None):
-            self._last_refusal = reason
+        if self._first(f'refused: {reason!r}'):
             print(f'[openless] start refused: {reason!r}', file=sys.stderr, flush=True)
 
     def feed(self, pcm):
@@ -379,15 +425,21 @@ class OpenLessBackend(VoiceBackend):
             return event
         if mode != "type":
             return {**event, "not_typed": "elevated"}
-        start, now = getattr(self, 'local_window', None), self._window()
-        if start and now and now != start:
-            return {**event, "not_typed": "moved"}  # another window in front now: never typed there
+        start = getattr(self, 'local_window', None)
+
+        def keep():   # never typed into another window that has come to the front
+            now = self._window()
+            return not (self.revoked or (start and now and now != start))
         from .elevation import ElevatedTarget
-        from .fast_insert import PartlyTyped, type_text
+        from .fast_insert import PartlyTyped, Stopped, type_text, type_while
         try:
-            (self.typer or type_text)(text)
+            type_while(self.typer or type_text, text, keep)
         except ElevatedTarget:
             not_typed = "elevated"
+        except Stopped as stopped:
+            if self.revoked:
+                return None   # the controller's cancel is on its way
+            not_typed = "switched" if stopped.typed else "moved"
         except PartlyTyped:
             not_typed = "partial"
         except Exception:   # plain OSError (lock screen, UAC prompt) or a typer bug

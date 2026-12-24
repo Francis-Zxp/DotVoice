@@ -22,7 +22,7 @@ MODIFIER_VKS = frozenset((0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 
 RID_INPUT, RID_HEADER = 0x10000003, 0x10000005
 WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_TIMER = 0xFF, 0xFE, 0x113
 WM_APP_MOUSE, WM_APP_PV60 = 0x8001, 0x8002
-RIDEV_REMOVE, RIDEV_INPUTSINK, RIDEV_DEVNOTIFY = 0x1, 0x100, 0x2000
+RIDEV_REMOVE, RIDEV_PAGEONLY, RIDEV_INPUTSINK, RIDEV_DEVNOTIFY = 0x1, 0x20, 0x100, 0x2000
 FALLBACK_SCAN_MS = 30000  # device changes arrive as WM_INPUT_DEVICE_CHANGE
 # Nothing registered yet (no receiver at start): no WM_INPUT_DEVICE_CHANGE can arrive, so
 # look this often instead. Enumeration is cheap.
@@ -69,6 +69,7 @@ user32.RegisterRawInputDevices.argtypes = [c.POINTER(Registration), w.UINT, w.UI
 user32.DefWindowProcW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
 user32.DefWindowProcW.restype = LRESULT
 user32.RegisterClassW.argtypes = [c.POINTER(WindowClass)]
+user32.RegisterClassW.restype = w.ATOM
 user32.CreateWindowExW.argtypes = [w.DWORD, w.LPCWSTR, w.LPCWSTR, w.DWORD,
                                   c.c_int, c.c_int, c.c_int, c.c_int,
                                   w.HWND, w.HMENU, w.HINSTANCE, c.c_void_p]
@@ -83,7 +84,8 @@ kernel32.GetModuleHandleW.restype = w.HMODULE
 
 def device_name(handle):
     size = w.UINT()
-    user32.GetRawInputDeviceInfoW(handle, 0x20000007, None, c.byref(size))
+    if user32.GetRawInputDeviceInfoW(handle, 0x20000007, None, c.byref(size)) == 0xFFFFFFFF:
+        return ""
     buf = c.create_unicode_buffer(size.value + 1)
     if user32.GetRawInputDeviceInfoW(handle, 0x20000007, buf, c.byref(size)) == 0xFFFFFFFF:
         return ""
@@ -113,7 +115,8 @@ def devices(all_supported=False):
             continue
         info = DeviceInfo(size=c.sizeof(DeviceInfo))
         size = w.UINT(c.sizeof(info))
-        user32.GetRawInputDeviceInfoW(entry.handle, 0x2000000B, c.byref(info), c.byref(size))
+        if user32.GetRawInputDeviceInfoW(entry.handle, 0x2000000B, c.byref(info), c.byref(size)) == 0xFFFFFFFF:
+            continue  # the collection may have gone away since its name was read
         page, usage = (1, 2) if entry.kind == 0 else (1, 6)
         if entry.kind == 2:
             page, usage = info.data[3] & 0xFFFF, info.data[3] >> 16
@@ -167,6 +170,7 @@ class RawMonitor:
         self.callback, self.error_callback = callback, error_callback
         self.devices_callback = devices_callback
         self.hwnd = None
+        self.window_class = None
         self.ready = threading.Event()
         self.thread = None
         self.paths = {}
@@ -205,6 +209,19 @@ class RawMonitor:
         if self.hwnd:
             user32.PostMessageW(self.hwnd, WM_APP_PV60, 0, 0)
 
+    def _register_usage(self, page, usage, flags):
+        """One usage, or (usage 0) a whole usage page, for this window. OSError: refused."""
+        reg = Registration(page, usage, flags | (RIDEV_PAGEONLY if usage == 0 else 0), self.hwnd)
+        if not user32.RegisterRawInputDevices(c.byref(reg), 1, c.sizeof(reg)):
+            raise c.WinError(c.get_last_error())
+
+    @staticmethod
+    def _unregister_usage(page, usage):
+        """Best effort: nothing for the user to do about a refusal, and the registration ends with
+        its window. (Windows refuses to remove a whole page without its own flag: error 87.)"""
+        reg = Registration(page, usage, RIDEV_REMOVE | (RIDEV_PAGEONLY if usage == 0 else 0), None)
+        user32.RegisterRawInputDevices(c.byref(reg), 1, c.sizeof(reg))
+
     def _register(self):
         current = devices(all_supported=True)
         baseus = [d for d in current if VID_PID in d["path"]]
@@ -215,11 +232,9 @@ class RawMonitor:
         # No RIDEV_NOLEGACY: native mouse/keyboard delivery remains intact.
         usages = {(d["page"], d["usage"]) for d in baseus if d["kind"] != 0}
         for page, usage in usages - self.registered:
-            flags = RIDEV_INPUTSINK | RIDEV_DEVNOTIFY | (0x20 if usage == 0 else 0)
-            reg = Registration(page, usage, flags, self.hwnd)
-            if not user32.RegisterRawInputDevices(c.byref(reg), 1, c.sizeof(reg)):
-                raise c.WinError(c.get_last_error())
+            self._register_usage(page, usage, RIDEV_INPUTSINK | RIDEV_DEVNOTIFY)
             self.registered.add((page, usage))
+            self.pv60_usages.discard((page, usage))
         self.pv60_devices = [d for d in current if PV60_ID in d["path"]]
         self.pv60_pages = {d["handle"]: d["page"] for d in self.pv60_devices if d["kind"] == 2}
         self._apply_pv60()
@@ -238,13 +253,11 @@ class RawMonitor:
                       if d["kind"] == 1 or (d["kind"] == 2 and d["page"] == CONSUMER_PAGE)}
         wanted -= self.registered
         for page, usage in wanted - self.pv60_usages:
-            reg = Registration(page, usage, RIDEV_INPUTSINK | (0x20 if usage == 0 else 0), self.hwnd)
-            if not user32.RegisterRawInputDevices(c.byref(reg), 1, c.sizeof(reg)):
-                raise c.WinError(c.get_last_error())
-        for page, usage in self.pv60_usages - wanted - self.registered:
-            reg = Registration(page, usage, RIDEV_REMOVE, None)
-            user32.RegisterRawInputDevices(c.byref(reg), 1, c.sizeof(reg))
-        self.pv60_usages = wanted
+            self._register_usage(page, usage, RIDEV_INPUTSINK)
+            self.pv60_usages.add((page, usage))
+        for page, usage in self.pv60_usages - wanted:
+            self._unregister_usage(page, usage)
+            self.pv60_usages.remove((page, usage))
 
     def _apply_mouse(self):
         want = self.want_mouse and bool(self.mouse_handles)
@@ -252,15 +265,11 @@ class RawMonitor:
         # the air mouse wants it, exactly as before.
         probe = self.on_pv60 is not None and any(d["kind"] == 0 for d in self.pv60_devices)
         self.probe_mouse = probe and not want
-        want = want or probe
-        if want and not self.mouse_registered:
-            reg = Registration(1, 2, RIDEV_INPUTSINK | RIDEV_DEVNOTIFY, self.hwnd)
-            if not user32.RegisterRawInputDevices(c.byref(reg), 1, c.sizeof(reg)):
-                raise c.WinError(c.get_last_error())
+        if (want or probe) and not self.mouse_registered:
+            self._register_usage(1, 2, RIDEV_INPUTSINK | RIDEV_DEVNOTIFY)
             self.mouse_registered = True
-        elif not want and self.mouse_registered:
-            reg = Registration(1, 2, RIDEV_REMOVE, None)
-            user32.RegisterRawInputDevices(c.byref(reg), 1, c.sizeof(reg))
+        elif not (want or probe) and self.mouse_registered:
+            self._unregister_usage(1, 2)
             self.mouse_registered = False
 
     def _input(self, raw_handle):
@@ -344,9 +353,10 @@ class RawMonitor:
                 elif msg == WM_APP_PV60:
                     self._register()
                 elif msg == 0x10:
-                    user32.DestroyWindow(hwnd)
+                    user32.PostQuitMessage(0)  # unregister the inputs before destroying their window
                     return 0
                 elif msg == 2:
+                    self.hwnd = None
                     user32.PostQuitMessage(0)
                     return 0
             except Exception as exc:
@@ -357,6 +367,7 @@ class RawMonitor:
         try:
             if not user32.RegisterClassW(c.byref(wc)):
                 raise c.WinError(c.get_last_error())
+            self.window_class = class_name
             self.hwnd = user32.CreateWindowExW(0, class_name, "", 0, 0, 0, 0, 0,
                                               w.HWND(-3), None, instance, None)
             if not self.hwnd:
@@ -370,12 +381,19 @@ class RawMonitor:
         except Exception as exc:
             self.error = str(exc)
             self.error_callback(self.error)
-            self.ready.set()
         finally:
             for page, usage in self.registered | self.pv60_usages | ({(1, 2)} if self.mouse_registered else set()):
-                reg = Registration(page, usage, RIDEV_REMOVE, None)
-                user32.RegisterRawInputDevices(c.byref(reg), 1, c.sizeof(reg))
-            user32.UnregisterClassW(class_name, instance)
+                self._unregister_usage(page, usage)
+            self.registered.clear()
+            self.pv60_usages.clear()
+            self.mouse_registered = self.probe_mouse = False
+            hwnd, self.hwnd = self.hwnd, None
+            if hwnd:
+                user32.DestroyWindow(hwnd)
+            if self.window_class:  # (a class another monitor registered stays its own)
+                user32.UnregisterClassW(self.window_class, instance)
+                self.window_class = None
+            self.ready.set()
 
     def close(self):
         if self.hwnd:

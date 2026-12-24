@@ -77,21 +77,27 @@ function sampleInstances(): PenInstance[] {
 export function createMock() {
   const handlers = new Set<Handler>();
   let notes = sampleNotes();
+  let notesPerReply = 0;  // QA: a long library comes in several replies, as from the core
   const trash = new Map<string, Note>();
   const params = new URLSearchParams(location.search);
   // ?devices=none previews the empty states (no receiver, Tidepool away).
   const noDevices = params.get('devices') === 'none';
   // ?wizard=1 previews a fresh install: the setup wizard opens by itself.
   const fresh = params.get('wizard') === '1';
+  // ?openless=unread: OpenLess's settings cannot be read (remote_input null), as 0.14.12 met OpenLess 2.0.5.
+  const openlessUnread = params.get('openless') === 'unread';
+  // ?slowsave=1: saving a key takes a moment (the field is read-only meanwhile).
+  const slowSave = params.get('slowsave') === '1';
   // 兼容管理员权限窗口: an administrator account, not elevated, no task (?admin=0: a standard account).
   const elevation: ElevationStatus = { elevated: false, available: params.get('admin') !== '0', task: 'missing', task_path: null, smoke: false, agent_connected: false, agent_error: null, agent_protocol: 1, agent_capable: true, protection: 'current', pin: 'ok', source_verified: true, task_enabled: false };
   const secrets: Partial<Record<SecretName, string>> = {};  // masked values only
+  let secretsRevision = 0;
   let testing = false;
   let meterTimer = 0;
   let meterUntil = 0;
   let pv60Mode: 'hold' | 'toggle' | null = null;  // the user's own PV60 choice, as the core keeps it
   const snap: Snapshot = {
-    version: '0.14.10-preview',
+    version: '0.14.14-preview',
     state: { phase: 'disconnected', message: '', armed: false },
     result: null,
     usage: {
@@ -172,16 +178,18 @@ export function createMock() {
     if (engine.kind !== 'hotkey') return { kind: engine.kind, label: { openless: 'OpenLess', volc: '豆包语音', dashscope: '阿里云百炼' }[engine.kind], external: false, ...hint };
     const app = apps.find((a) => a.profile === engine.hotkey.profile);
     const name = app?.name ?? '自定义快捷键';
-    return { kind: 'hotkey', label: name, external: true, app: name, profile: engine.hotkey.profile, combo: engine.hotkey.keys || app?.combo || '', style: app?.style ?? engine.hotkey.style, ...hint };
+    return { kind: 'hotkey', label: name, external: true, app: name, profile: engine.hotkey.profile, combo: engine.hotkey.keys || app?.combo || '', style: app?.style ?? engine.hotkey.style,
+      discards: !!app?.cancel, ...hint };
   };
   const secretsChanged = (name: SecretName) => {
+    secretsRevision += 1;
     const status = secretStatus();
     emit('secrets', status);
     if (name === 'volc.api_key' || name === 'volc.access_token') { snap.engine = engineInfo(snap.prefs.engine!); emit('engine', snap.engine); }
     return status;
   };
   const SECRET_NAMES: SecretName[] = ['volc.api_key', 'volc.access_token', 'dashscope.api_key', 'llm.api_key'];
-  const secretStatus = () => ({ secrets: Object.fromEntries(SECRET_NAMES.map((name) => [name, { set: !!secrets[name], masked: secrets[name] ?? '' }])) });
+  const secretStatus = () => ({ secrets: Object.fromEntries(SECRET_NAMES.map((name) => [name, { set: !!secrets[name], masked: secrets[name] ?? '' }])), revision: secretsRevision });
   const busy = () => ['starting', 'recording', 'processing'].includes(snap.state.phase);
   const state = (phase: Snapshot['state']['phase'], message = '') => {
     // Whisper boosting is reported per session: always on "始终", never on "关闭".
@@ -243,7 +251,7 @@ export function createMock() {
         notes = [{ id, created: now(), tags: [], title: polished.split('。')[0] + '。', source: polished, text: polished, duration: (end - 2100) / 1000 }, ...notes.filter((x) => x.id !== id)];
         emit('result', { text: polished, seconds: 0.4, envelope, destination: 'notes', note_id: id });
         emit('note_saved', { id });
-        state('idle', '笔记已保存；按笔继续记录下一段');
+        state('idle', '本段已结束；按笔继续记录下一段');
       } else {
         emit('result', { text: polished, seconds: 0.42, envelope, destination: 'input' });
         state('idle', '本段已完成');
@@ -341,8 +349,17 @@ export function createMock() {
     emit('result', value);
     state('idle', '文字没能输入到管理员权限窗口，已保留在本次结果里');
   };
-  // What the setup wizard holds right now: test mode and the microphone meter (UI QA).
+  // What the setup wizard holds right now: test mode and the microphone meter (UI QA). forget: a
+  // core that restarted knows of neither.
   const leases = () => ({ testing, meter: meterUntil > Date.now() });
+  const forget = () => { testing = false; };
+  // QA: read or replace the note library (and how much of it one reply carries); drive another app.
+  const library = (next?: Note[], perReply?: number) => { if (next) notes = next; if (perReply != null) notesPerReply = perReply; return notes; };
+  const bridge = (profile: string) => {
+    snap.prefs.engine = { ...snap.prefs.engine!, kind: 'hotkey', hotkey: { profile, keys: '', style: 'toggle' } };
+    snap.engine = engineInfo(snap.prefs.engine);
+    emit('engine', snap.engine);
+  };
   const monitors: OverlayMonitor[] = [
     { name: String.raw`\\.\DISPLAY1`, primary: true, width: 3840, height: 2160, scale_factor: 1.5 },
     { name: String.raw`\\.\DISPLAY2`, primary: false, width: 2560, height: 1600, scale_factor: 2 },
@@ -362,7 +379,7 @@ export function createMock() {
   // restartError: the next 重新启动核心 fails with it.
   const coreStatus: { running: boolean; ready: boolean; down: { message: string; code?: number; restarting?: boolean } | null } = { running: true, ready: true, down: null };
   const coreQa = { restartError: '' };
-  (window as any).__demo = { play, speak, pv60, refuse, latch, session, key, setMode, setTool, emit, state, setInstances, snap, secrets, blocked, refused, elevation, leases, monitors, layout, shellEmit, hits, calls, fail, coreStatus, coreQa };
+  (window as any).__demo = { play, speak, pv60, refuse, latch, session, key, setMode, setTool, emit, state, setInstances, snap, secrets, blocked, refused, elevation, leases, forget, library, bridge, monitors, layout, shellEmit, hits, calls, fail, coreStatus, coreQa };
   const query = params.get('demo');
   const live = params.get('live');  // ?live=remote: the demo session streams accurate words
   if (query === 'input' || query === 'notes') setTimeout(() => play(query, { source: live === 'remote' || live === 'cloud' ? live : undefined }), 400);
@@ -438,7 +455,12 @@ export function createMock() {
         }
         case 'snapshot': return { ...snap, usage: { ...snap.usage, now: now() } };
         case 'action':
-          if (params.action === 'arm') state('idle', '连接成功；把光标放进编辑框后使用笔上录音键');
+          if (params.action === 'arm' && noDevices) {
+            // Like the core: on, and waiting for a pen.
+            snap.state = { phase: 'disconnected', message: '还没有插入翻页笔的接收器，插上后会自动接通', armed: true, waiting: 'pen' };
+            snap.armed = true;
+            emit('state', snap.state);
+          } else if (params.action === 'arm') state('idle', '连接成功；把光标放进编辑框后使用笔上录音键');
           else if (params.action === 'disarm') state('disconnected', '已暂停，麦克风已释放');
           else if (params.action === 'stop') state('processing', '识别中');
           if ((params.action === 'arm' || params.action === 'disarm') && snap.prefs.voice?.armed !== (params.action === 'arm')) {
@@ -450,7 +472,10 @@ export function createMock() {
         case 'set_mode': return setMode(params.value, params.source);
         case 'toggle_mode': return setMode(MODES[(MODES.indexOf(snap.destination) + 1) % MODES.length], 'ui');
         case 'set_tool': return setTool(TOOLS.includes(params.tool) ? params.tool : 'mouse');
-        case 'notes': return { items: notes, tags: tagsOf(notes), warning: '' };
+        case 'notes': {
+          const at = Number(params.page ?? 0), size = notesPerReply || notes.length || 1;
+          return { items: notes.slice(at, at + size), ...(at ? {} : { tags: tagsOf(notes), warning: '' }), ...(at + size < notes.length ? { next: String(at + size) } : {}) };
+        }
         case 'update_note': {
           // Like the core: the text is trimmed and the title follows its first line.
           const text = String(params.text).trim();
@@ -506,9 +531,11 @@ export function createMock() {
         }
         case 'secret_status': return secretStatus();
         case 'secret_set': {
+          if (slowSave) await new Promise((done) => setTimeout(done, 900));
           const value = String(params.value ?? '').trim();
           if (!SECRET_NAMES.includes(params.name)) return { error: '不支持的密钥名称' };
           if (/\s|[^\x21-\x7e]/.test(value)) return { error: '密钥格式不正确（不能含空格、换行或中文）' };
+          if (params.only_new && (!value || secrets[params.name as SecretName])) return { ...secretStatus(), ...(value ? { exists: true } : {}) };
           if (value) secrets[params.name as SecretName] = mask(value); else delete secrets[params.name as SecretName];
           return secretsChanged(params.name);
         }
@@ -535,7 +562,7 @@ export function createMock() {
           return { error: '这个引擎没有连接测试' };
         }
         case 'hotkey_detect': return { apps: structuredClone(apps), mic: MIC, custom_mic_hint: `在目标软件的设置里把麦克风选为「${MIC}」（翻页笔接收器）；软件没有麦克风选项时，打开 Windows 设置 → 系统 → 声音 → 输入，把它设为默认录音设备。` };
-        case 'openless_status': return { installed: true, running: true, remote_input: true, paired: true, port: 8443, active: snap.engine?.kind === 'openless', connected: snap.engine?.kind === 'openless' && snap.armed };
+        case 'openless_status': return { installed: true, running: true, remote_input: openlessUnread ? null : true, paired: true, port: openlessUnread ? null : 8443, active: snap.engine?.kind === 'openless', connected: snap.engine?.kind === 'openless' && snap.armed };
         case 'wizard_test': testing = !!params.enabled; return { ok: true, enabled: testing };
         case 'mic_meter': {
           meterUntil = Date.now() + Number(params.seconds ?? 0) * 1000;

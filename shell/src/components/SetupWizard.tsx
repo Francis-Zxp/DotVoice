@@ -8,7 +8,11 @@ import { AnimatePresence, motion } from 'motion/react';
 import { ArrowLeft, ArrowRight, Check, Loader2, Mic, MousePointerClick, NotebookPen, Presentation, RotateCcw, Sparkles } from 'lucide-react';
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { call } from '../lib/bridge';
-import { ENGINE_TITLE, engineToneVars, handedTo, HELP, hotkeyWarnings, missing, SECRET, STYLE_TEXT, switchText } from '../lib/engine';
+import { remoteInput } from '../lib/openless';
+import {
+  BAILIAN_KEY_HINT, BAILIAN_REGION_HINT, bailianConsole, dashscopeRegion, ENGINE_TITLE, engineToneVars, handedTo, HELP, hotkeyWarnings, missing, SECRET,
+  STYLE_TEXT, switchText,
+} from '../lib/engine';
 import { act, levels, useStore } from '../lib/store';
 import type { EngineKind, EnginePrefs, HotkeyApp, Prefs } from '../lib/types';
 import { describedModel, micPhase, presentPen, recordingModel, recordKey } from '../lib/devices';
@@ -16,7 +20,7 @@ import { cheatSheet, closeStep, escapeInField, hasUnsavedSecret, hotkeyChoice, r
 import { LiveWave } from '../overlay/LiveWave';
 import { DEFAULT_ENGINE, ENGINE_ICON } from '../pages/EngineSection';
 import { BaseusArt, Pv60Art } from './DeviceArt';
-import { HelpLink, KeyCaps, SecretField, setEngine, TestButton, useEngineData } from './EngineParts';
+import { HelpLink, KeyCaps, KeyForm, SecretField, setEngine, TestButton, useEngineData } from './EngineParts';
 import { Segmented, spring, Tip, useReducedMotion } from './ui';
 import { VoiceScore } from './VoiceScore';
 
@@ -34,7 +38,7 @@ const slide = {
 
 export function SetupWizard() {
   const open = useStore((s) => s.wizardOpen);
-  return <AnimatePresence>{open && <Wizard key="wizard" />}</AnimatePresence>;
+  return <AnimatePresence>{open && <KeyForm key="wizard"><Wizard /></KeyForm>}</AnimatePresence>;
 }
 
 function Wizard() {
@@ -68,6 +72,15 @@ function Wizard() {
   useEffect(() => renewWhileActive(windowPresence(),
     () => { call('wizard_test', { enabled: true }).catch(() => {}); },
     () => { call('wizard_test', { enabled: false }).catch(() => {}); }, 30000), []);
+  // A core that restarted meanwhile knows nothing of this: told at once, or the next press before
+  // the renewal above would be a real dictation or note.
+  const starts = useStore((s) => s.coreStarts);
+  const seenStarts = useRef(starts);
+  useEffect(() => {
+    if (seenStarts.current === starts) return;
+    seenStarts.current = starts;
+    if (windowPresence().active()) call('wizard_test', { enabled: true }).catch(() => {});
+  }, [starts]);
   function requestClose(typing = false) {
     const next = closeStep({ typing, unsaved: hasUnsavedSecret(dialog.current), confirming: confirming === 'close' });
     if (next === 'confirm') { pending.current = close; setConfirming('close'); }
@@ -121,7 +134,9 @@ function Wizard() {
   }
   const chosenCurrent = choice.kind === engine.kind && (choice.kind !== 'hotkey' || choice.profile === engine.hotkey.profile);
   const hotkey = choice.kind === 'hotkey' ? hotkeyChoice(engine.hotkey, choice.profile ?? '') : null;
-  const blocked = chosenCurrent ? null : missing(choice.kind, hotkey ? { ...engine, hotkey: { ...engine.hotkey, ...hotkey } } : engine, secrets);
+  // The engine in use too, once the keys are known: with its key cleared, the test step could only fail.
+  const blocked = chosenCurrent && !secrets ? null
+    : missing(choice.kind, hotkey ? { ...engine, hotkey: { ...engine.hotkey, ...hotkey } } : engine, secrets);
   async function applyChoice() {
     if (chosenCurrent) { go(2); return; }
     setApplying(true);
@@ -302,7 +317,10 @@ function EngineStep({ choice, onChoose, engine }: { choice: Choice; onChoose: (c
     { key: 'volc', kind: 'volc', title: '豆包语音', badge: '推荐', desc: '在线流式，最快最准；需要火山引擎的 API Key' },
     { key: 'dashscope', kind: 'dashscope', title: '阿里云百炼', desc: 'Fun-ASR 实时识别；需要百炼的 API Key' },
     ...(showOpenLess ? [{ key: 'openless', kind: 'openless' as const, title: 'OpenLess',
-      desc: !openless ? (data.loading ? '正在检查…' : '暂时无法检查，可在设置里刷新') : openless.running ? (openless.remote_input && openless.paired ? '已安装 · 运行中 · 远程输入已开' : '已安装 · 运行中 · 需开启远程输入') : '已安装 · 未运行' }] : []),
+      desc: !openless ? (data.loading ? '正在检查…' : '暂时无法检查，可在设置里刷新') : openless.running
+        ? { on: '已安装 · 运行中 · 远程输入已开', unknown: '已安装 · 运行中', off: '已安装 · 运行中 · 需开启远程输入',
+            unpaired: '已安装 · 运行中 · 需开启远程输入' }[remoteInput(openless)]
+        : '已安装 · 未运行' }] : []),
     ...apps.map((app) => ({ key: 'hotkey:' + app.profile, kind: 'hotkey' as const, profile: app.profile, title: app.name, badge: '实验',
       desc: `检测到 · 热键桥接，${app.running ? '正在运行' : '已安装'}` })),
   ];
@@ -357,7 +375,7 @@ function VolcQuick({ engine }: { engine: EnginePrefs }) {
   const resource = volcResourceChoice(engine.volc.resource_id);
   return (
     <div className="grid gap-3">
-      <div className="quick-row"><span className="quick-label">API Key</span><SecretField name={engine.volc.auth === 'key' ? SECRET.volcKey : SECRET.volcToken}
+      <div className="quick-row"><span className="quick-label">{engine.volc.auth === 'key' ? 'API Key' : 'Access Token'}</span><SecretField name={engine.volc.auth === 'key' ? SECRET.volcKey : SECRET.volcToken}
         label={engine.volc.auth === 'key' ? '豆包 API Key' : '豆包 Access Token'} placeholder={engine.volc.auth === 'key' ? '粘贴新版控制台的 API Key' : '粘贴 Access Token'} /></div>
       <div className="quick-row"><span className="quick-label">资源</span>
         <Segmented label="豆包资源" size="sm" value={resource.value}
@@ -374,11 +392,13 @@ function DashQuick({ engine }: { engine: EnginePrefs }) {
     <div className="grid gap-3">
       <div className="quick-row"><span className="quick-label">API Key</span><SecretField name={SECRET.dashscope} label="百炼 API Key" /></div>
       <div className="quick-row"><span className="quick-label">地域</span>
-        <Segmented label="百炼地域" size="sm" value={engine.dashscope.region} onChange={(region) => setEngine({ dashscope: { region } })}
+        <Segmented label="百炼地域" size="sm" value={engine.dashscope.region}
+          onChange={(region) => setEngine({ dashscope: dashscopeRegion(region, engine.dashscope.model) })}
           options={[{ value: 'cn', label: '北京' }, { value: 'intl', label: '新加坡' }]} />
       </div>
-      <p className="faint text-[12px] leading-relaxed">在阿里云百炼控制台的「API Key」页面创建；北京与新加坡的 Key 不通用。</p>
-      <TestButton kind="dashscope"><span className="engine-help"><HelpLink url={HELP.bailianKey}>如何获取 API Key</HelpLink></span></TestButton>
+      <p className="faint text-[12px] leading-relaxed">{BAILIAN_KEY_HINT}{BAILIAN_REGION_HINT}</p>
+      <TestButton kind="dashscope"><span className="engine-help"><HelpLink url={HELP.bailianKey}>如何获取 API Key</HelpLink>
+        <HelpLink url={bailianConsole(engine.dashscope.region)}>百炼控制台</HelpLink></span></TestButton>
     </div>
   );
 }
@@ -438,7 +458,9 @@ function TryStep({ onBack }: { onBack: () => void }) {
   const external = engine.external;
   const typedOk = external && typedThisRound(typed, baseline.current);
   let body: ReactNode;
-  if (phase === 'disconnected') {
+  if (state.waiting === 'pen') {
+    body = <Stage tone="calm" spinner title="还没有插入翻页笔" text="把接收器插到电脑上，几秒后会自动接通。" />;
+  } else if (phase === 'disconnected') {
     body = (
       <Stage tone="calm" title="语音输入已暂停" text={words.paused}>
         <button className="btn btn-primary" disabled={arming} onClick={arm}>{arming ? <Loader2 size={14} className="animate-spin" /> : <Mic size={15} />}启用语音</button>

@@ -14,7 +14,7 @@ import { accelerator, sameAccelerator } from '../lib/hotkey';
 import { elevationView, refreshElevation, type ElevationStatus } from '../lib/elevation';
 import { bindingText, slotLabel } from '../lib/format';
 import { act, useStore } from '../lib/store';
-import type { Bindings, OverlayAnchor, OverlayMonitor, Prefs, Tool, WhisperMode } from '../lib/types';
+import type { Bindings, OverlayAnchor, OverlayMonitor, Prefs, ProbeEvent, Tool, WhisperMode } from '../lib/types';
 import { EngineSection } from './EngineSection';
 import { ANCHORS } from '../overlay/layout';
 
@@ -420,21 +420,22 @@ function LearnDialog({ open, onClose }: { open: { device: string; slot: string }
   // PV60: one press is saved at once (keymap: only vendor keys take two taps); its release never fires.
   const single = open?.device === 'pv60';
   const status = learn?.status ?? 'waiting';
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
   useEffect(() => {
-    if (status === 'done' || status === 'timeout' || status === 'cancelled') {
-      const timer = window.setTimeout(onClose, status === 'done' ? 900 : 1600);
+    if (open && (status === 'done' || status === 'timeout' || status === 'cancelled')) {
+      const timer = window.setTimeout(() => closeRef.current(), status === 'done' ? 900 : 1600);
       return () => clearTimeout(timer);
     }
-  }, [status, onClose]);
+  }, [open, status]);
+  const recording = useRef(false);
+  recording.current = !!open && status !== 'done';
   async function cancel() {
-    await act('binding_cancel');
-    onClose();
+    if (recording.current) await act('binding_cancel');
+    closeRef.current();
   }
-  // Leaving the page with the dialog open (Ctrl+1…5) still ends the core's recording, or the
-  // next ordinary pen press would be saved as this binding.
-  const openRef = useRef(open);
-  openRef.current = open;
-  useEffect(() => () => { if (openRef.current) call('binding_cancel').catch(() => {}); }, []);
+  // Leaving the page during learning must release the next ordinary pen press.
+  useEffect(() => () => { if (recording.current) call('binding_cancel').catch(() => {}); }, []);
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') cancel(); };
@@ -686,7 +687,7 @@ function SoundsCard({ prefs, setPrefs }: { prefs: Prefs; setPrefs: SetPrefs }) {
         <Switch label="声音提示" checked={prefs.sounds.enabled} onChange={(v) => setPrefs({ sounds: { enabled: v } })} />
       </SettingRow>
       <SettingRow title="保持音频设备唤醒" description="不让音箱、耳机休眠吞掉提示音"
-        detail="蓝牙音箱 / 耳机、显示器音频安静几秒后会休眠，吞掉第一声提示音。开启后保持一个听不见的音频流（蓝牙设备会稍多耗一点电）；用电池且 30 分钟没有笔的活动时自动停止。">
+        detail="蓝牙音箱 / 耳机、显示器音频安静几秒后会休眠，吞掉第一声提示音。开启后保持一个听不见的音频流（蓝牙设备会稍多耗一点电）；没插翻页笔、或用电池且 30 分钟没有笔的活动时自动停止。">
         <Switch label="保持音频设备唤醒" checked={prefs.sounds.keep_awake ?? true} disabled={!prefs.sounds.enabled} onChange={(v) => setPrefs({ sounds: { keep_awake: v } })} />
       </SettingRow>
       <SettingRow title="音量">
@@ -796,6 +797,17 @@ function CapsuleCard({ prefs, setPrefs }: { prefs: Prefs; setPrefs: SetPrefs }) 
   );
 }
 
+// The store keeps each packet object when newer packets arrive in the same millisecond.
+const probeKeys = new WeakMap<ProbeEvent, number>();
+let nextProbeKey = 0;
+function probeKey(packet: ProbeEvent) {
+  const existing = probeKeys.get(packet);
+  if (existing !== undefined) return existing;
+  const key = nextProbeKey++;
+  probeKeys.set(packet, key);
+  return key;
+}
+
 function ProbeCard() {
   const probe = useStore((s) => s.probe);
   const [on, setOn] = useState(false);
@@ -818,7 +830,7 @@ function ProbeCard() {
             <div className="scroll num glass-flat mb-4 max-h-[180px] space-y-1 px-3 py-2 text-[12.5px]">
               {probe.length === 0 && <p className="faint m-0 flex items-center gap-2 py-1"><span className="listen-dot" />按一下笔上的键…</p>}
               {probe.map((p) => (
-                <motion.div key={p.at + (p.code ?? '') + (p.vk ?? '')} className="flex gap-3" initial={{ opacity: 0, x: -6 }} animate={{ opacity: 1, x: 0 }}>
+                <motion.div key={probeKey(p)} className="flex gap-3" initial={{ opacity: 0, x: -6 }} animate={{ opacity: 1, x: 0 }}>
                   <span className="faint w-[70px]">{new Date(p.at).toLocaleTimeString('zh-CN')}</span>
                   <span className="w-[80px] font-semibold">{p.interface}</span>
                   <span>{p.code ? `键码 ${p.code}${p.label ? ` ${p.label}` : ''}` : p.vk != null ? `VK ${p.vk.toString(16).toUpperCase()} ${p.down ? '按下' : '松开'}`

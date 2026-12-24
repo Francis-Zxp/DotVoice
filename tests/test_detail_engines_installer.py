@@ -57,8 +57,12 @@ class InstallerScriptTests(unittest.TestCase):
     def test_upgrade_deletes_its_backup_only_after_success(self):
         lines = lines_of('install.ps1')
         rollback = index_of(lines, 'Move-Item -LiteralPath $backup -Destination $target')
-        removal = index_of(lines, 'Remove-Item -LiteralPath $backup -Recurse')
-        self.assertTrue(lines[removal].strip().startswith('if ($backup)'))
+        # (0.14.12: by its own list of files, never the folder as a whole: test_fix01412_installer.py)
+        self.assertNotIn('Remove-Item -LiteralPath $backup', ' '.join(lines))
+        removal = index_of(lines, 'Remove-DotVoiceOldFiles $backup')
+        # Only once a portable copy's data (runtime\) in it has moved out, or there was none.
+        self.assertTrue(lines[removal].strip().startswith('if ($remove -and'))
+        self.assertLess(index_of(lines, 'Move-Item -LiteralPath $portable -Destination $kept'), removal)
         self.assertLess(rollback, removal)
         self.assertLess(removal, index_of(lines, "Write-Output ('Installed: '"))
 

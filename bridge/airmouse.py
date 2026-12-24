@@ -533,6 +533,9 @@ class AirMouse:
         self.ctrl_at = float('-inf')
         self.held = {}            # vk -> (role, pressed_at)
         self.locked = False       # left button held by a ③ grab
+        self.release_pending = False  # a refused button-up is still owed, even while ⑤ moves
+        self.lock_events = []
+        self.notifying_lock = False
         self.grab_ctrl = False    # the grab's button went down as a Ctrl+press: so goes its release
         self.on_lock = None       # callback(bool, how) so the capsule can show the held button
         self.on_wheel = None      # callback(role) -> True when it used the scroll (magnifier zoom)
@@ -642,6 +645,7 @@ class AirMouse:
         than the system's double-click time, two quick clicks make one. While a grab
         holds the button a tap does nothing (the next ③ press puts it down)."""
         self.tapped()
+        self._release_grab(pending_only=True)
         if not self._clicks():
             return False
         with self.lock:
@@ -661,6 +665,7 @@ class AirMouse:
 
     def right_click(self):
         """④ long press (its learned vendor code): a right click at the cursor."""
+        self._release_grab(pending_only=True)
         if not self._clicks():
             return False
         with self.lock:
@@ -680,6 +685,7 @@ class AirMouse:
         any other code, ⑤ let go). In every mode, but not in a slideshow (skip_slideshow) -
         the magnifier excepted. Without ⑤ nothing happens: the key keeps its own function.
         True when it scrolled or zoomed."""
+        self._release_grab(pending_only=True)
         with self.lock:
             self._stop_wheel()
             how = self._wheel_step(role, WHEEL_STEP)
@@ -742,25 +748,30 @@ class AirMouse:
         and stays down while ⑤ moves the pointer (in any order of keys); the next ③
         press, short or long, puts it down. No recent ⑤ use is needed. Holding two keys
         at once proved unreliable: pressing ⑤ makes the pen re-report codes mid-hold."""
-        if not self.running or not self.remap_enabled:
-            return False
         with self.lock:
-            self.mute_until = self.clock() + MUTE  # the pen's Shift+F5 / Win / Enter-up follow
-            if self.locked:
-                self._release_grab()  # putting it down is always allowed
-                return True
-            if not self.buttons or self._presenting():
-                self.mute_until = float('-inf')
+            if not self.running or not self.remap_enabled:
                 return False
-            if self.drag_timer:
-                self.drag_timer.cancel()  # a re-reported 6B must not queue a second grab
-            self.drag_timer = threading.Timer(DRAG_DELAY, self._grab)
-            self.drag_timer.daemon = True
-            self.drag_timer.start()
-            return True
+            self.mute_until = self.clock() + MUTE  # the pen's Shift+F5 / Win / Enter-up follow
+            if not self.locked:
+                if not self.buttons or self._presenting():
+                    self.mute_until = float('-inf')
+                    return False
+                if self.drag_timer:
+                    self.drag_timer.cancel()  # a re-reported 6B must not queue a second grab
+                timer = threading.Timer(DRAG_DELAY, lambda: self._grab(timer))
+                self.drag_timer = timer
+                timer.daemon = True
+                timer.start()
+                return True
+            released = self._put_down()
+        if released:
+            self._notify_lock()
+        return True
 
-    def _grab(self):
+    def _grab(self, timer=None):
         with self.lock:
+            if timer is not None and timer is not self.drag_timer:
+                return  # cancelled while its callback was waiting for this lock
             self.drag_timer = None
             if self.locked or not self.remap_enabled or not self.buttons:
                 return
@@ -771,22 +782,34 @@ class AirMouse:
             except OSError:
                 return
             self.locked, self.grab_ctrl = True, ctrl
+            self.lock_events.append(True)
             self.last_activity = self.clock()  # the idle release counts from here
-        self._notify_lock(True, 'grab')
+        self._notify_lock()
 
-    def _release_grab(self):
+    def _put_down(self, clear_keys=False):
+        """Under self.lock, return True only when Windows accepted the grab's release."""
+        if clear_keys:
+            self.held.clear()
+            self._stop_wheel()
+        if self.drag_timer:
+            self.drag_timer.cancel()
+            self.drag_timer = None
+        if not self.locked:
+            return False
+        try:
+            self.sender('left', False, self.grab_ctrl)
+        except OSError:
+            self.release_pending = True
+            return False
+        self.locked = self.release_pending = False
+        self.lock_events.append(False)
+        return True
+
+    def _release_grab(self, pending_only=False):
         with self.lock:
-            if self.drag_timer:
-                self.drag_timer.cancel()
-                self.drag_timer = None
-            if not self.locked:
-                return
-            try:
-                self.sender('left', False, self.grab_ctrl)
-            except OSError:
-                pass
-            self.locked = False
-        self._notify_lock(False, 'grab')
+            released = (not pending_only or self.release_pending) and self._put_down()
+        if released:
+            self._notify_lock()
 
     def end_drag(self):
         """The ③ release report: nothing to do, a grab ends on the next ③ press."""
@@ -847,7 +870,11 @@ class AirMouse:
                 # Outside the lock: this may wait a moment for Raw Input's report of the Shift.
                 pen = self.guard.typed_by_pen()
             with self.lock:
+                was_locked = self.locked
                 swallow = self._remap(vk, down, injected, self.clock(), pen)
+                released = was_locked and not self.locked
+            if released:
+                self._notify_lock()
         if injected:
             return swallow
         guard = self.guard
@@ -878,7 +905,10 @@ class AirMouse:
             role, _ = self.held[vk]
             if down:
                 if role in ('wheel_up', 'wheel_down'):
-                    self._wheel(role)  # auto-repeat keeps scrolling
+                    try:
+                        self._wheel(role)
+                    except OSError:
+                        pass  # a refused scroll still belongs to this swallowed press
                 return True
             del self.held[vk]  # (a key rebound while pressed still gets its release swallowed)
             return True
@@ -886,7 +916,7 @@ class AirMouse:
             return False
         if vk == VK_PRIOR and self.locked:
             # ③'s short press types PageUp: it puts the grabbed button down instead of paging.
-            self._release_grab()
+            self._put_down()
             self.held[vk] = ('swallow', now)
             return True
         role = next((name for name in ('wheel_up', 'wheel_down') if vk in self.mapping.get(name, ())), None)
@@ -922,20 +952,38 @@ class AirMouse:
             pass
         self._send(role)
 
-    def _notify_lock(self, locked, how):
-        callback = self.on_lock
-        if callback:
-            try:
-                callback(locked, how)
-            except Exception:
-                pass
+    def _notify_lock(self):
+        # Transitions queue under the mouse lock; one caller delivers them outside it.
+        with self.lock:
+            if self.notifying_lock:
+                return
+            self.notifying_lock = True
+        while True:
+            with self.lock:
+                if not self.lock_events:
+                    self.notifying_lock = False
+                    return
+                locked = self.lock_events.pop(0)
+            callback = self.on_lock
+            if callback:
+                try:
+                    callback(locked, 'grab')
+                except Exception:
+                    pass
 
     def expire(self, idle=20):
         """A forgotten grab is put down after `idle` seconds without air-mouse use. ⑤ held
         counts as use, but a lost release report (73) only for WHEEL_POINTER_MAX: in input /
         notes modes nothing else clears `holding`, so the button would stay down for good."""
-        if self.locked and not self.pointing(limit=WHEEL_POINTER_MAX) and self.clock() - self.last_activity > idle:
-            self.release_all()
+        with self.lock:
+            if self.release_pending:
+                released = self._put_down()
+            elif self.locked and not self.pointing(limit=WHEEL_POINTER_MAX) and self.clock() - self.last_activity > idle:
+                released = self._put_down(clear_keys=True)
+            else:
+                return
+        if released:
+            self._notify_lock()
 
     def start(self):
         with self.life:
@@ -989,19 +1037,9 @@ class AirMouse:
         """Nothing the pen holds outlives the hook, the receiver or the switch: put a grab
         down and forget held volume keys."""
         with self.lock:
-            self.held.clear()
-            self._stop_wheel()
-            if self.drag_timer:
-                self.drag_timer.cancel()
-                self.drag_timer = None
-            locked, self.locked = self.locked, False
-            if locked:
-                try:
-                    self.sender('left', False, self.grab_ctrl)
-                except OSError:
-                    pass
-        if locked:
-            self._notify_lock(False, 'grab')
+            released = self._put_down(clear_keys=True)
+        if released:
+            self._notify_lock()
 
     def stop(self):
         with self.life:

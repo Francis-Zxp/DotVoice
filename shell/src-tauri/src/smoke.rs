@@ -845,6 +845,13 @@ pub fn run(app: AppHandle) {
             report.insert("closedToTray".into(), json!(wait_until(Duration::from_secs(3), || !window
                 .is_visible()
                 .unwrap_or(true))));
+            // In the tray its web view stops drawing ten seconds later, by itself, and goes on resting:
+            // the focus leaving a window that was in use must not wake it.
+            let rests = |limit| {
+                let resting = || crate::rest::draws(&app, "main") == Some(false);
+                wait_until(Duration::from_secs(limit), resting) && { std::thread::sleep(Duration::from_millis(600)); resting() }
+            };
+            report.insert("mainRestsInTray".into(), json!(rests(14)));
             // A second launch must hand over to this instance and exit.
             let second = std::env::current_exe()
                 .ok()
@@ -852,6 +859,7 @@ pub fn run(app: AppHandle) {
             report.insert("secondLaunchRestored".into(), json!(wait_until(Duration::from_secs(8), || window
                 .is_visible()
                 .unwrap_or(false))));
+            report.insert("mainDrawsWhenOpened".into(), json!(crate::rest::draws(&app, "main") == Some(true)));
             if let Some(mut child) = second {
                 let exited = wait_until(Duration::from_secs(5), || matches!(child.try_wait(), Ok(Some(_))));
                 report.insert("secondInstanceExited".into(), json!(exited));
@@ -859,6 +867,14 @@ pub fn run(app: AppHandle) {
                     let _ = child.kill();
                 }
             }
+            // The pointer crossing the tray icon while the window is being opened keeps nothing closed.
+            let _ = window.close();
+            wait_until(Duration::from_secs(3), || !window.is_visible().unwrap_or(true));
+            crate::rest::after(&app, "main", Duration::ZERO);
+            let rested = rests(5);
+            let handle = app.clone();
+            let _ = app.run_on_main_thread(move || { crate::show_main(&handle); crate::rest::soon(&handle, "main"); });
+            report.insert("mainOpensUnderThePointer".into(), json!(rested && wait_until(Duration::from_secs(3), || window.is_visible().unwrap_or(false))));
         }
         capsule_tour(&app, &mut report);
         // Liquid-glass backdrop: pixels behind the capsule can be copied.
@@ -867,6 +883,7 @@ pub fn run(app: AppHandle) {
             report.insert("backdropCaptured".into(), json!(bytes > 8 + 200 * 4));
         }
         // Present mode: the laser must actually reach the screen, then hide when idle.
+        report.insert("stageRestsOutsidePresenting".into(), json!(wait_until(Duration::from_secs(12), || crate::rest::draws(&app, "stage") == Some(false))));
         let (cx, cy) = cursor();
         let before = red_pixels_near(cx, cy, 40);
         let capsule_visible = app.state::<overlay::OverlayState>().visible.load(std::sync::atomic::Ordering::SeqCst);
