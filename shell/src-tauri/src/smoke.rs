@@ -63,6 +63,24 @@ pub fn create_windows(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+/// The pages load and ask their first questions before setup goes on, as they do on a PC where the
+/// last window takes its time: messages are handled as while a web view is made, but the app's own
+/// loop does not run yet. (0.14.14: the capsule missed that it was in use, and never showed.)
+pub fn let_the_pages_ask_first() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE};
+    let end = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < end {
+        unsafe {
+            let mut message: MSG = std::mem::zeroed();
+            while PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn alive(pid: u32) -> bool {
     unsafe {
         let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
@@ -307,6 +325,17 @@ fn window_role(app: &AppHandle, hwnd: isize) -> String {
     app.webview_windows().into_iter().find_map(|(label, window)|
         window.hwnd().ok().filter(|h| h.0 as isize == hwnd).map(|_| label))
         .unwrap_or_else(|| "external-window".into())
+}
+
+/// The first thing after a start: a switch of the mode draws a card, and it goes again. Nothing has
+/// moved the capsule's window yet - every later check does, which hid 0.14.14's silent capsule.
+fn capsule_answers(app: &AppHandle, report: &mut Map<String, Value>) {
+    report.insert("capsuleStartsWithoutAnError".into(), json!(overlay::snapshot(app).is_some_and(|s| s.model["chip"]["kind"] != "error")));
+    let drawn = |on: bool, limit: u64| wait_until(Duration::from_secs(limit), || overlay::card_drawn(app) == on);
+    let _ = app.emit_to("overlay", "core://event", json!({"event": "mode", "data":
+        {"value": "notes", "pending": null, "armed": true, "source": "key", "tool": "laser"}}));
+    report.insert("capsuleShowsRightAfterStart".into(), json!(drawn(true, 4)));
+    report.insert("capsuleGoesAgain".into(), json!(drawn(false, 8)));
 }
 
 /// Exercise the real HWND notification/drag path without changing Windows displays.
@@ -803,6 +832,7 @@ pub fn run(app: AppHandle) {
             .is_some())));
         let snapshot = tauri::async_runtime::block_on(core.call("snapshot", Value::Null, Duration::from_secs(10)));
         report.insert("coreSnapshot".into(), json!(snapshot.as_ref().map(|s| s["smoke"] == true).unwrap_or(false)));
+        capsule_answers(&app, &mut report);
         placement_checks(&app, &mut report);
         multi_monitor_checks(&app, &mut report);
         let main = app.get_webview_window("main");

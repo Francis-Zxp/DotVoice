@@ -191,6 +191,8 @@ pub struct CoreClient<R: Runtime = Wry> {
     capsule: AtomicBool,
     /// Bumped by every new start: a pending automatic retry of an older one stands down.
     retry_gen: AtomicU64,
+    /// The first start has come out one way or the other (a core runs, or `down` says why not).
+    begun: AtomicBool,
     pub quitting: AtomicBool,
     maintenance: AtomicBool,
     exiting: AtomicUsize,
@@ -359,6 +361,7 @@ impl<R: Runtime> CoreClient<R> {
             last_fatal: Mutex::new(None),
             capsule: AtomicBool::new(true),
             retry_gen: AtomicU64::new(0),
+            begun: AtomicBool::new(false),
             quitting: AtomicBool::new(false),
             maintenance: AtomicBool::new(false),
             exiting: AtomicUsize::new(0),
@@ -457,7 +460,7 @@ impl<R: Runtime> CoreClient<R> {
 
     fn attempt(self: &Arc<Self>, generation: u64, tries: usize) -> Result<(), String> {
         let error = match self.spawn() {
-            Ok(()) => return Ok(()),
+            Ok(()) => { self.begun.store(true, Ordering::SeqCst); return Ok(()); }
             Err(error) => error,
         };
         let wait = self.backoff.get(tries).copied();
@@ -471,6 +474,7 @@ impl<R: Runtime> CoreClient<R> {
             "fatal": true,
             "retry_in": wait.map(|w| w.as_secs().max(1)),
         }));
+        self.begun.store(true, Ordering::SeqCst);
         let data = json!(message);
         (self.on_event)(&self.app, "fatal", &data);
         let _ = self.app.emit("core://event", json!({ "event": "fatal", "data": data }));
@@ -647,6 +651,15 @@ impl<R: Runtime> CoreClient<R> {
         drop(running);
         // Why there is none, when that is known (instead of a bare '未运行').
         Err(self.down_message().unwrap_or_else(|| "点声核心未运行".into()))
+    }
+
+    /// A page is there before the first core is started: until that has come out, a request waits.
+    /// "Not running" would read as a fault, and every start would open with one.
+    pub async fn begun(&self, limit: Duration) {
+        let end = Instant::now() + limit;
+        while !self.begun.load(Ordering::SeqCst) && !self.quitting.load(Ordering::SeqCst) && Instant::now() < end {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     pub async fn call(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
@@ -1147,6 +1160,28 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2), "took {:?}", started.elapsed());
         assert!(core.pending.lock().unwrap().is_empty(), "no reply is waited for");
         core.shutdown(Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_page_that_asks_before_the_first_start_waits_for_it() {
+        let wait = |core: &Arc<CoreClient<_>>, limit| {
+            let (core, started) = (Arc::clone(core), Instant::now());
+            std::thread::spawn(move || { tauri::async_runtime::block_on(core.begun(limit)); started.elapsed() })
+        };
+        for (name, command, runs) in [("begun", fake_core(IDLE), true), ("begun-failed", missing_core(), false)] {
+            let (core, _, _app) = client(name, command, vec![]);
+            let asked = wait(&core, Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(150));
+            assert!(!asked.is_finished(), "nothing has come out yet");
+            assert_eq!(core.start().is_ok(), runs);
+            assert!(asked.join().unwrap() < Duration::from_secs(15), "either way it goes on");
+            assert!(wait(&core, Duration::from_secs(20)).join().unwrap() < Duration::from_secs(5), "and never waits again");
+            assert_eq!(core.status()["down"].is_null(), runs, "by then the reason is known");
+            core.shutdown(Duration::from_secs(2));
+        }
+        // A start that never comes keeps nobody for ever.
+        let (core, _, _app) = client("never-begun", missing_core(), vec![]);
+        assert!(wait(&core, Duration::from_millis(60)).join().unwrap() < Duration::from_secs(5));
     }
 
     #[test]

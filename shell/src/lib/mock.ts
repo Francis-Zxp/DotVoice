@@ -97,7 +97,7 @@ export function createMock() {
   let meterUntil = 0;
   let pv60Mode: 'hold' | 'toggle' | null = null;  // the user's own PV60 choice, as the core keeps it
   const snap: Snapshot = {
-    version: '0.14.14-preview',
+    version: '0.14.15-preview',
     state: { phase: 'disconnected', message: '', armed: false },
     result: null,
     usage: {

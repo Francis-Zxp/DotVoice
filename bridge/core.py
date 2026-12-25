@@ -44,7 +44,7 @@ from .updates import UpdateWatch
 from .tidepool import CANCEL_FAILED, CANCEL_UNCONFIRMED, TidepoolAdapter
 from .usage import UsageLedger
 
-VERSION = '0.14.14'
+VERSION = '0.14.15'
 BUSY = ('starting', 'recording', 'processing')
 RESTORE_QUIET = 90  # s: restoring the voice at logon, failed connects make no error cue
 # s between tries to restore it when Tidepool cannot be paused for it yet (随拿随用 off; its receiver

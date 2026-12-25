@@ -52,7 +52,10 @@ const QUICK = { duration: .18, ease: EASE };
    (0.10.6: an empty glass pill after a quick mode switch). SHOWN is that state for
    content that fades and blurs out; the filter is dropped once it is sharp. */
 const SHOWN = { opacity: 1, filter: 'blur(0px)', transitionEnd: { filter: 'none' } };
-const FAST_CAPTURE_MS = 34;  // ~2 frames: wait this long for the backdrop, then show the fallback
+const FAST_CAPTURE_MS = 34;  // ~2 frames: wait this long for a newer backdrop than the fresh one at hand
+/* Without a fresh one (the first card after a pause, so most cards) a missed copy means the grey
+   fallback for the whole showing, and a copy takes 23-38 ms here (2026-12-25): wait longer. */
+const FIRST_CAPTURE_MS = 120;
 const LATE_CAPTURE_MS = 48;  // a capture landing later may contain the (fading-in) card: discard
 const STALE_MS = 8000;       // reuse a previous backdrop on quick re-entry only while fresh
 const BASE_LIGHT = -2 * Math.PI / 3;
@@ -307,7 +310,7 @@ export function Overlay() {
   }, []);
 
   /* Reveal at once. If the card is fully gone, copy the backdrop first and use it
-     when it lands within ~2 frames; otherwise show the frosted fallback and
+     when it lands in time (FIRST_/FAST_CAPTURE_MS); otherwise show the frosted fallback and
      crossfade the copy in if it lands before the card is visibly there. While
      the previous card is still fading out it must not be copied: re-enter with
      the last backdrop if it is fresh. */
@@ -337,7 +340,7 @@ export function Overlay() {
       setGlass({ ...copy, id: ++glassSeq, at: performance.now() });
     };
     const capture = copyDesktop();
-    Promise.race([capture, sleep(FAST_CAPTURE_MS)]).then((quick) => {
+    Promise.race([capture, sleep(fresh() ? FAST_CAPTURE_MS : FIRST_CAPTURE_MS)]).then((quick) => {
       if (token !== showing.current) return;
       if (quick) accept(quick);
       else {

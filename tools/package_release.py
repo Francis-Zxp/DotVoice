@@ -8,7 +8,7 @@ import zipfile
 
 root = Path(__file__).resolve().parents[1]
 out = root / 'release'
-version = '0.14.14'
+version = '0.14.15'
 portable = out / f'DotVoice-{version}-windows-x64.zip'
 source = out / f'DotVoice-{version}-source.zip'
 SKIP_DIRS = {'__pycache__', 'references', 'device-refs', 'backups', 'runtime', 'node_modules', 'target', 'dist', 'gen', '.venv', '.git'}
@@ -50,7 +50,8 @@ def source_entries():
              'docs/releases/RELEASE_0.14.7.md', 'docs/releases/RELEASE_0.14.8.md',
              'docs/releases/RELEASE_0.14.9.md', 'docs/releases/RELEASE_0.14.10.md',
              'docs/releases/RELEASE_0.14.11.md', 'docs/releases/RELEASE_0.14.12.md',
-             'docs/releases/RELEASE_0.14.13.md', 'docs/releases/RELEASE_0.14.14.md']
+             'docs/releases/RELEASE_0.14.13.md', 'docs/releases/RELEASE_0.14.14.md',
+             'docs/releases/RELEASE_0.14.15.md']
     entries = [(root / name, Path('DotVoice-source') / name) for name in files]
     for folder in ['bridge', 'shell', 'tests', 'tools', 'design', 'docs/images', 'licenses', 'integrations', 'installer', '.github']:
         entries += [(p, Path('DotVoice-source') / p.relative_to(root)) for p in (root / folder).rglob('*')

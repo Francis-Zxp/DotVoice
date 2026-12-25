@@ -359,6 +359,7 @@ fn on_core_event(app: &AppHandle, event: &str, data: &Value) {
 #[tauri::command]
 async fn core_call<R: Runtime>(app: AppHandle<R>, method: String, params: Option<Value>) -> Result<Value, String> {
     let core = Arc::clone(&app.state::<Arc<CoreClient<R>>>());
+    core.begun(Duration::from_secs(30)).await;
     // Tidepool hand-off may legitimately wait up to ~20 s for its receiver.
     core.call(&method, params.unwrap_or(Value::Null), Duration::from_secs(40)).await
 }
@@ -674,11 +675,12 @@ fn main() {
     if smoke {
         // A native check must not hand over to the user's live voice instance.
         context.config_mut().identifier.push_str(".smoke");
-        // Nor leave a WebView2 profile behind: setup makes the windows with theirs in the
-        // run's temp folder (smoke::create_windows).
-        for window in &mut context.config_mut().app.windows {
-            window.create = false;
-        }
+    }
+    // Setup makes the windows itself, once the core client is there: Tauri would make them before,
+    // and a page that asked it something meanwhile never got an answer (until 0.14.15). A smoke
+    // run's have their WebView2 profile in its temp folder (smoke::create_windows).
+    for window in &mut context.config_mut().app.windows {
+        window.create = false;
     }
     if start_hidden() { ask_no_focus(context.config_mut()); }
     let app = tauri::Builder::default()
@@ -719,12 +721,17 @@ fn main() {
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
-            if smoke {
-                smoke::create_windows(&handle)?;
-            }
             stage::recover_cursor();
             let core = CoreClient::new(handle.clone(), smoke, on_core_event);
             app.manage(Arc::clone(&core));
+            if smoke {
+                smoke::create_windows(&handle)?;
+                smoke::let_the_pages_ask_first();
+            } else {
+                for config in &app.config().app.windows {
+                    tauri::WebviewWindowBuilder::from_config(&handle, config)?.build()?;
+                }
+            }
             shortcut::init(&handle, smoke);
             tray::build(&handle)?;
             if let Some(Ok(hwnd)) = app.get_webview_window("main").map(|window| window.hwnd()) {

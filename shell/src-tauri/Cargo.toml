@@ -1,6 +1,6 @@
 [package]
 name = "dotvoice"
-version = "0.14.14"
+version = "0.14.15"
 description = "点声 DotVoice desktop shell"
 edition = "2021"
 publish = false

@@ -165,6 +165,8 @@ pub struct OverlayState {
     pub visible: AtomicBool,
     placement: Mutex<PlacementState>, reposition: Condvar,
     model: Mutex<Option<PublishedModel>>,
+    /// Held while a page is told its layout: the last one told is the current one.
+    telling: Mutex<()>,
 }
 
 #[derive(Serialize)]
@@ -295,8 +297,27 @@ pub fn publish(window: &WebviewWindow, model: Value) -> Result<PublishedModel, S
         *cached = Some(value.clone()); value
     };
     let labels: Vec<_> = state.windows.lock().unwrap().keys().filter(|label| label.as_str() != CONTROLLER).cloned().collect();
-    for label in labels { let _ = window.app_handle().emit_to(label, "overlay://model", &value); }
+    if !labels.is_empty() {
+        let (app, value) = (window.app_handle().clone(), value.clone());
+        // Behind the listeners being registered (tell_layout); a mirror drops an older seq itself.
+        tauri::async_runtime::spawn(async move {
+            for label in labels { let _ = app.emit_to(label, "overlay://model", &value); }
+        });
+    }
     Ok(value)
+}
+/// Tell a capsule's page the layout it has now. Never from the main thread itself: what is sent
+/// from there reaches the page at once, ahead of the page's own listener, whose registration waits
+/// in the main thread's queue. The page had asked just before (not in use yet), the one event that
+/// said otherwise was lost, and the capsule stayed blank until the next start (0.14.14).
+fn tell_layout(app: &AppHandle, label: &str) {
+    let (app, label) = (app.clone(), label.to_string());
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<OverlayState>();
+        let _telling = state.telling.lock().unwrap();
+        let layout = state.windows.lock().unwrap().get(&label).map(|w| w.layout.clone());
+        if let Some(layout) = layout { let _ = app.emit_to(label.as_str(), "overlay://layout", &layout); }
+    });
 }
 pub fn action(window: &WebviewWindow, action: Value) -> Result<(), String> {
     if !is_overlay(window.label()) || !layout(window).active { return Err("胶囊窗口未启用".into()) }
@@ -310,6 +331,10 @@ pub fn set_interactive(window: &WebviewWindow, rect: Option<Rect>) {
     let rect = rect.filter(|r| [r.x, r.y, r.width, r.height].iter().all(|v| v.is_finite()) && r.width > 0.0 && r.height > 0.0);
     if let Some(w) = state.windows.lock().unwrap().get_mut(window.label()) { w.interactive = rect; }
     state.changed.notify_all();
+}
+/// Is there a card on the capsule's own window? The page reports where it is once it is drawn.
+pub fn card_drawn(app: &AppHandle) -> bool {
+    app.state::<OverlayState>().windows.lock().unwrap().get(CONTROLLER).is_some_and(|w| w.interactive.is_some())
 }
 pub fn apply_prefs(app: &AppHandle, prefs: &Value) {
     let settings = Settings::from_prefs(prefs);
@@ -366,7 +391,7 @@ fn reconcile(app: &AppHandle) {
             let mut windows = state.windows.lock().unwrap();
             let w = windows.entry(target.label.clone()).or_insert_with(|| WindowState::new(&target.label));
             let changed = w.layout != layout || w.screen != Some(target.screen);
-            w.layout = layout.clone(); w.screen = Some(target.screen); changed
+            w.layout = layout; w.screen = Some(target.screen); changed
         };
         let (x, y) = target.screen.position(target.saved, &settings.anchor);
         let position = PhysicalPosition::new(x, y);
@@ -374,16 +399,15 @@ fn reconcile(app: &AppHandle) {
         if window.outer_size().ok() != Some(target.screen.size()) { let _ = window.set_size(target.screen.size()); }
         if window.outer_position().ok() != Some(position) { let _ = window.set_position(position); }
         if state.visible.load(Ordering::SeqCst) { show_one(&window); } else { hide_one(&window); }
-        if changed { let _ = window.emit_to(window.label(), "overlay://layout", &layout); }
+        if changed { tell_layout(app, window.label()); }
     }
     let existing: Vec<_> = state.windows.lock().unwrap().keys().cloned().collect();
     for label in existing.into_iter().filter(|label| !desired.contains(label)) {
         if let Some(window) = app.get_webview_window(&label) {
             hide_one(&window);
             if label == CONTROLLER {
-                let inactive = Layout::inactive(CONTROLLER);
-                if let Some(w) = state.windows.lock().unwrap().get_mut(&label) { w.layout = inactive.clone(); }
-                let _ = window.emit_to(window.label(), "overlay://layout", inactive);
+                if let Some(w) = state.windows.lock().unwrap().get_mut(&label) { w.layout = Layout::inactive(CONTROLLER); }
+                tell_layout(app, &label);
             } else {
                 let _ = window.destroy();
                 state.windows.lock().unwrap().remove(&label);

@@ -1,6 +1,6 @@
 ﻿# Install a built release over the user's running DotVoice (agent, elevated core and interface), then
 # start the new interface, which offers the administrator update. Usage:
-#   pwsh -File tools\install_over_running.ps1 -Version 0.14.13
+#   pwsh -File tools\install_over_running.ps1 -Version 0.14.15
 param([Parameter(Mandatory)][string]$Version)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -64,6 +64,7 @@ $bad = @($manifest | Where-Object { (Get-FileHash -LiteralPath (Join-Path $targe
 "left-over backup folders: " + (@(Get-ChildItem -LiteralPath (Split-Path $target) -Directory -Filter 'DotVoice-backup-*' -ErrorAction SilentlyContinue).Count)
 
 # 5. Start the new interface (as the user, not elevated): it offers the administrator update.
-Start-Process -FilePath (Join-Path $target 'DotVoice.exe') -WorkingDirectory $target
+#    Through Explorer: a child of the program that runs this script would end with it (2026-12-25).
+Start-Process -FilePath explorer.exe -ArgumentList ('"' + (Join-Path $target 'DotVoice.exe') + '"')
 Start-Sleep -Seconds 12
 Show-DotVoice 'after start'

@@ -15,6 +15,35 @@ const micState = (value: unknown): MicState | undefined => (value === 'warming' 
 /** 'instances' events carry the list (or { instances }); the owner's name shows from two pens on. */
 const presentPens = (data: any): number => (Array.isArray(data) ? data : data?.instances ?? []).filter((p: PenInstance) => p?.present).length;
 
+/** ms until a capsule that is not in use asks again whether it still is not. */
+export const ASK_AGAIN_MS = [250, 500, 1000, 2000, 4000, 8000];
+
+/** The page's layout: as an event says it, else as asked. A capsule not in use draws nothing at all,
+    so that answer is never taken for good: asked a moment too early at the start, with the event
+    that followed it lost, the capsule stayed blank until the next start (0.14.14). */
+export function watchLayout(take: (layout: OverlayLayout) => void): () => void {
+  let cancelled = false, told = 0, timer = 0;
+  let stop = () => {};
+  const ask = async (tries: number) => {
+    const before = told;
+    const current = await shell.overlayLayout().catch(() => undefined);
+    // An event that came meanwhile is newer than this answer, and what it says is certain.
+    if (cancelled || before !== told) return;
+    if (current) take(current);
+    if (!current?.active && tries < ASK_AGAIN_MS.length) timer = window.setTimeout(() => void ask(tries + 1), ASK_AGAIN_MS[tries]);
+  };
+  const load = async () => {
+    stop = await onOverlay<OverlayLayout>('layout', data => {
+      told++;
+      if (!cancelled) take(data);
+    });
+    if (cancelled) { stop(); return; }
+    await ask(0);
+  };
+  void load().catch(console.error);
+  return () => { cancelled = true; clearTimeout(timer); stop(); };
+}
+
 export function useOverlayModel(applyAppearance: (prefs: Snapshot['prefs']) => void) {
   const [layout, setLayout] = useState<OverlayLayout | null>(null);
   const [owned, dispatch] = useReducer(reduce, initial);
@@ -27,21 +56,7 @@ export function useOverlayModel(applyAppearance: (prefs: Snapshot['prefs']) => v
   const usedStartupCache = useRef(false);
   const controller = layout?.controller;
 
-  useEffect(() => {
-    let cancelled = false, received = false;
-    let stop = () => {};
-    const load = async () => {
-      stop = await onOverlay<OverlayLayout>('layout', data => {
-        received = true;
-        if (!cancelled) setLayout(data);
-      });
-      if (cancelled) { stop(); return; }
-      const current = await shell.overlayLayout();
-      if (!cancelled && !received && current) setLayout(current);
-    };
-    void load().catch(console.error);
-    return () => { cancelled = true; stop(); };
-  }, []);
+  useEffect(() => watchLayout(setLayout), []);
 
   useEffect(() => {
     if (controller == null) return;
