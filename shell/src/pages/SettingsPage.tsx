@@ -340,7 +340,7 @@ function DiagnosticsRow({ prefs, setPrefs }: { prefs: Prefs; setPrefs: SetPrefs 
 function BindingsCard() {
   const bindings = useStore((s) => s.bindings);
   const [tab, setTab] = useState<DeviceTab>('baseus');
-  const [learning, setLearning] = useState<{ device: string; slot: string } | null>(null);
+  const [learning, setLearning] = useLearning();
   const slots = ['toggle_mode', 'quick_note', 'arm_toggle', 'cancel'];
   const current = bindings?.devices?.[tab] ?? {};
   // From the live bindings: a cleared slot is not described as if it still worked.
@@ -409,6 +409,14 @@ function BindingsCard() {
       <LearnDialog open={learning} onClose={() => setLearning(null)} />
     </Glass>
   );
+}
+
+/** The key being recorded (for LearnDialog); none any more once the core has restarted. */
+function useLearning() {
+  const [learning, setLearning] = useState<{ device: string; slot: string } | null>(null);
+  const starts = useStore((s) => s.coreStarts);
+  useEffect(() => setLearning(null), [starts]);
+  return [learning, setLearning] as const;
 }
 
 function LearnDialog({ open, onClose }: { open: { device: string; slot: string } | null; onClose: () => void }) {
@@ -557,7 +565,7 @@ function AirMouseCard({ prefs, setPrefs }: { prefs: Prefs; setPrefs: SetPrefs })
   const bindings = useStore((s) => s.bindings);
   // From the live device list (B34): a receiver plugged in after start is seen at once.
   const active = useStore((s) => baseusPresent(s.devices));
-  const [learning, setLearning] = useState<{ device: string; slot: string } | null>(null);
+  const [learning, setLearning] = useLearning();
   const baseus = bindings?.devices?.baseus ?? {};
   async function learn(slot: string) {
     useStore.setState({ learn: null });
@@ -815,6 +823,9 @@ function ProbeCard() {
   const onRef = useRef(false);
   onRef.current = on;
   useEffect(() => () => { if (onRef.current) call('probe', { enabled: false }).catch(() => {}); }, []);
+  // A restarted core probes nothing.
+  const starts = useStore((s) => s.coreStarts);
+  useEffect(() => setOn(false), [starts]);
   async function toggle(value: boolean) {
     if (await act('probe', { enabled: value })) setOn(value);
     if (value) useStore.setState({ probe: [] });

@@ -48,8 +48,9 @@ fn ask_no_focus(config: &mut tauri::Config) {
 /// window means the user put it in the tray).
 static PAGE_SHOWN: AtomicBool = AtomicBool::new(false);
 static ELEVATION_CHECKED: AtomicBool = AtomicBool::new(false);
-static ELEVATION_PAGES: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-static ELEVATION_NOTICE: Mutex<Option<String>> = Mutex::new(None);
+static LISTENING_PAGES: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// (title, words) the shell said before both pages could hear it.
+static EARLY_CARDS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
 /// Show the main window on its first finished page load only: Started comes before any CSS
 /// or script (an empty frame with just its shadow), and a later load keeps the tray choice.
@@ -222,10 +223,13 @@ fn apply_hotkeys(app: &AppHandle, prefs: &Value) {
             .map_err(|error| error.to_string())
     });
     for (accelerator, error) in errors {
-        let _ = app.emit(
-            "core://event",
-            json!({ "event": "notice", "data": format!("快捷键 {accelerator} 无法注册：{}", hotkey_problem(&accelerator)) }),
-        );
+        let words = format!("快捷键 {accelerator} 无法注册：{}", hotkey_problem(&accelerator));
+        // In the tray (every logon start) nobody sees the main window's toast: the capsule says it.
+        if app.get_webview_window("main").is_some_and(|w| w.is_visible().unwrap_or(false)) {
+            let _ = app.emit("core://event", json!({ "event": "notice", "data": words }));
+        } else {
+            capsule_card(app, "快捷键没有生效", &words);
+        }
         // The raw reason, for diagnosis only (runtime/ui-errors.log).
         if let Some(core) = app.try_state::<Arc<CoreClient>>() {
             core.notify("log_ui_error", json!({ "where": "hotkey", "detail": format!("{accelerator}: {error}") }));
@@ -242,9 +246,7 @@ fn shown_phase(state: &Value) -> &str {
 /// Core events that the shell itself acts on (tray, hotkeys, overlay position).
 fn on_core_event(app: &AppHandle, event: &str, data: &Value) {
     match event {
-        "notice" if ELEVATION_PAGES.load(Ordering::SeqCst) != 3 => {
-            if let Some(message) = data.as_str() { *ELEVATION_NOTICE.lock().unwrap() = Some(message.to_string()); }
-        }
+        "elevation_notice" => elevation_warning(app, data.as_str().unwrap_or_default()),
         "ready" => {
             reconcile_elevation(app, data["prefs"]["general"]["run_elevated"].as_bool());
             let phase = shown_phase(&data["state"]);
@@ -357,9 +359,11 @@ fn on_core_event(app: &AppHandle, event: &str, data: &Value) {
 /// the reason and reads the rest from core_status (whether the shell is restarting the core);
 /// nothing is replayed to it as an event.
 #[tauri::command]
-async fn core_call<R: Runtime>(app: AppHandle<R>, method: String, params: Option<Value>) -> Result<Value, String> {
-    let core = Arc::clone(&app.state::<Arc<CoreClient<R>>>());
-    core.begun(Duration::from_secs(30)).await;
+async fn core_call<R: Runtime>(window: tauri::WebviewWindow<R>, method: String, params: Option<Value>) -> Result<Value, String> {
+    page_listens(window.app_handle(), window.label());
+    let core = Arc::clone(&window.state::<Arc<CoreClient<R>>>());
+    // Longer than an administrator core may take to answer on a cold disk (attach_agent: 45 s).
+    core.begun(Duration::from_secs(120)).await;
     // Tidepool hand-off may legitimately wait up to ~20 s for its receiver.
     core.call(&method, params.unwrap_or(Value::Null), Duration::from_secs(40)).await
 }
@@ -377,9 +381,11 @@ fn core_status(core: tauri::State<'_, Arc<CoreClient>>) -> Value {
     core.status()
 }
 
+/// Not on the main thread: connecting to the administrator core takes seconds, and every window waited.
 #[tauri::command]
-fn core_restart(core: tauri::State<'_, Arc<CoreClient>>) -> Result<(), String> {
-    core.restart()
+async fn core_restart(app: AppHandle) -> Result<(), String> {
+    let core = Arc::clone(&app.state::<Arc<CoreClient>>());
+    tauri::async_runtime::spawn_blocking(move || core.restart()).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -464,11 +470,6 @@ fn hide_main_window(app: AppHandle) {
     }
 }
 
-#[tauri::command]
-fn quit_app(app: AppHandle) {
-    quit(&app);
-}
-
 fn is_smoke() -> bool {
     std::env::args().any(|a| a == "--smoke")
 }
@@ -518,14 +519,29 @@ fn reconcile_elevation(app: &AppHandle, saved: Option<bool>) {
     });
 }
 
-fn elevation_warning(app: &AppHandle, message: &str) {
-    if ELEVATION_PAGES.load(Ordering::SeqCst) != 3 {
-        *ELEVATION_NOTICE.lock().unwrap() = Some(message.to_string());
-        return;
+fn elevation_warning(app: &AppHandle, message: &str) { capsule_card(app, "管理员启动设置", message); }
+
+/// A page asks the core something only once its listener is there: what waited for both goes out now.
+fn page_listens<R: Runtime>(app: &AppHandle<R>, label: &str) {
+    let bit = match label { "main" => 1, "overlay" => 2, _ => return };
+    let before = LISTENING_PAGES.fetch_or(bit, Ordering::SeqCst);
+    if before == 3 || before | bit != 3 { return; }
+    let early = std::mem::take(&mut *EARLY_CARDS.lock().unwrap());
+    for (title, words) in early { capsule_card(app, &title, &words); }
+}
+
+/// Say something of the shell's own in the main window and on the capsule.
+fn capsule_card<R: Runtime>(app: &AppHandle<R>, title: &str, message: &str) {
+    {
+        let mut early = EARLY_CARDS.lock().unwrap();
+        if LISTENING_PAGES.load(Ordering::SeqCst) != 3 {
+            early.push((title.to_string(), message.to_string()));
+            return;
+        }
     }
     let _ = app.emit("core://event", json!({"event":"notice","data":message}));
     let _ = app.emit("core://event", json!({"event":"refusal","data":{
-        "reason":"elevation-protection", "title":"管理员启动设置", "hint":message,
+        "reason":"elevation-protection", "title":title, "hint":message,
         "pen_label":"", "owner_label":"", "latched":false,
         "at":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d|d.as_secs_f64()).unwrap_or(0.0)
     }}));
@@ -713,7 +729,6 @@ fn main() {
             view_drawn,
             show_main_window,
             hide_main_window,
-            quit_app,
             elevation_status,
             elevation_set,
             elevation_restart,
@@ -732,6 +747,7 @@ fn main() {
                     tauri::WebviewWindowBuilder::from_config(&handle, config)?.build()?;
                 }
             }
+            for window in app.webview_windows().values() { rest::reload_after_crash(window); }
             shortcut::init(&handle, smoke);
             tray::build(&handle)?;
             if let Some(Ok(hwnd)) = app.get_webview_window("main").map(|window| window.hwnd()) {
@@ -784,14 +800,6 @@ fn main() {
         })
         .on_page_load(|webview, payload| {
             let finished = payload.event() == tauri::webview::PageLoadEvent::Finished;
-            if finished {
-                let bit = match webview.label() { "main" => 1, "overlay" => 2, _ => 0 };
-                ELEVATION_PAGES.fetch_or(bit, Ordering::SeqCst);
-                if ELEVATION_PAGES.load(Ordering::SeqCst) == 3 {
-                    let notice = ELEVATION_NOTICE.lock().unwrap().take();
-                    if let Some(notice) = notice { elevation_warning(webview.app_handle(), &notice); }
-                }
-            }
             // Nobody sees these two yet: the presenting window waits for its mode, and after a
             // logon start the main one waits in the tray.
             if finished {
@@ -902,6 +910,25 @@ mod tests {
         let app = tauri::test::mock_app();
         on_second_start(app.handle());
         show_main(app.handle());
+    }
+
+    #[test]
+    fn a_card_from_before_the_pages_listen_waits_for_both() {
+        use super::{capsule_card, page_listens, Arc};
+        use tauri::Listener;
+        let app = tauri::test::mock_app();
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&told);
+        app.listen_any("core://event", move |event| log.lock().unwrap().push(event.payload().to_string()));
+        capsule_card(app.handle(), "快捷键没有生效", "已被占用");
+        page_listens(app.handle(), "stage");
+        page_listens(app.handle(), "main");
+        assert!(told.lock().unwrap().is_empty(), "the capsule would miss it");
+        page_listens(app.handle(), "overlay");
+        page_listens(app.handle(), "overlay");
+        let told = told.lock().unwrap();
+        assert_eq!(told.len(), 2, "one toast, one card, once");
+        assert!(told[0].contains("notice") && told[1].contains("refusal") && told[1].contains("快捷键没有生效"));
     }
 
     #[test]

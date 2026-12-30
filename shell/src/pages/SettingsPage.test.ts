@@ -5,7 +5,7 @@ import { openSettingsGroup, SettingsPage, type SettingsGroup } from './SettingsP
 
 const hooks = vi.hoisted(() => ({ slots: [] as any[], cursor: 0 }));
 const core = vi.hoisted(() => ({
-  state: { prefs: {}, engine: {}, learn: null as null | { status: string }, probe: [] as ProbeEvent[] },
+  state: { prefs: {}, engine: {}, coreStarts: 1, learn: null as null | { status: string }, probe: [] as ProbeEvent[] },
   act: vi.fn(async (_method: string) => true),
   call: vi.fn(async (_method: string) => true),
 }));
@@ -130,4 +130,13 @@ it('gives identical probe packets distinct keys that survive prepending and trun
   const after = keys();
   expect(after.slice(1)).toEqual(before.slice(0, 39));
   expect(before).not.toContain(after[0]);
+});
+
+it('a restarted core is not waiting for the key: the dialog closes', async () => {
+  const bindings = card('pen', 'BindingsCard');
+  await elements(bindings()).find(e => e.props.children === '录制')!.props.onClick();
+  expect(child(bindings(), 'LearnDialog').props.open).toBeTruthy();
+  core.state.coreStarts++;
+  bindings();
+  expect(child(bindings(), 'LearnDialog').props.open).toBeNull();
 });

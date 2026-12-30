@@ -8,7 +8,7 @@ import zipfile
 
 root = Path(__file__).resolve().parents[1]
 out = root / 'release'
-version = '0.14.15'
+version = '0.14.16'
 portable = out / f'DotVoice-{version}-windows-x64.zip'
 source = out / f'DotVoice-{version}-source.zip'
 SKIP_DIRS = {'__pycache__', 'references', 'device-refs', 'backups', 'runtime', 'node_modules', 'target', 'dist', 'gen', '.venv', '.git'}
@@ -37,21 +37,8 @@ def skipped(relative):
 def source_entries():
     files = ['core_main.py', 'config.json', 'requirements.txt', 'requirements-build.txt', 'build.ps1',
              'README.md', '.gitignore', 'LICENSE', 'THIRD_PARTY_PV60.md', '.gitattributes',
-             'docs/VALIDATION.md', 'docs/ACCEPTANCE.md', 'docs/RELEASING.md', 'docs/版本历史.md',
-             'docs/releases/RELEASE_0.9.6.md', 'docs/releases/RELEASE_0.11.5.md',
-             'docs/releases/RELEASE_0.11.6.md', 'docs/releases/RELEASE_0.11.7.md',
-             'docs/releases/RELEASE_0.11.8.md', 'docs/releases/RELEASE_0.11.9.md',
-             'docs/releases/RELEASE_0.11.10.md', 'docs/releases/RELEASE_0.11.11.md',
-             'docs/releases/RELEASE_0.12.0.md', 'docs/releases/RELEASE_0.13.0.md',
-             'docs/releases/RELEASE_0.13.1.md', 'docs/releases/RELEASE_0.14.0.md',
-             'docs/releases/RELEASE_0.14.1.md', 'docs/releases/RELEASE_0.14.2.md',
-             'docs/releases/RELEASE_0.14.3.md', 'docs/releases/RELEASE_0.14.4.md',
-             'docs/releases/RELEASE_0.14.5.md', 'docs/releases/RELEASE_0.14.6.md',
-             'docs/releases/RELEASE_0.14.7.md', 'docs/releases/RELEASE_0.14.8.md',
-             'docs/releases/RELEASE_0.14.9.md', 'docs/releases/RELEASE_0.14.10.md',
-             'docs/releases/RELEASE_0.14.11.md', 'docs/releases/RELEASE_0.14.12.md',
-             'docs/releases/RELEASE_0.14.13.md', 'docs/releases/RELEASE_0.14.14.md',
-             'docs/releases/RELEASE_0.14.15.md']
+             'docs/VALIDATION.md', 'docs/ACCEPTANCE.md', 'docs/RELEASING.md', 'docs/版本历史.md']
+    files += [str(p.relative_to(root)) for p in sorted((root / 'docs/releases').glob('RELEASE_*.md'))]
     entries = [(root / name, Path('DotVoice-source') / name) for name in files]
     for folder in ['bridge', 'shell', 'tests', 'tools', 'design', 'docs/images', 'licenses', 'integrations', 'installer', '.github']:
         entries += [(p, Path('DotVoice-source') / p.relative_to(root)) for p in (root / folder).rglob('*')

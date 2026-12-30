@@ -382,6 +382,7 @@ fn reconcile(app: &AppHandle) {
                         continue;
                     }
                 };
+                crate::rest::reload_after_crash(&window);
                 prepare(&window); window
             }
         };

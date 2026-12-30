@@ -39,29 +39,6 @@ export interface CoreState {
   tail?: boolean;
 }
 
-/** 'refusal' events: a pen press that did not start (or end) anything, worded by the core.
-    quiet: someone is recording (no sound was played; the capsule adds a small pill beside
-    that card). latched: a Baseus pen's light is on although nothing records. */
-export interface Refusal {
-  reason: string;
-  title: string;
-  hint: string;
-  pen_label?: string;
-  owner_label?: string;
-  latched?: boolean;
-  quiet?: boolean;
-  at?: number;
-}
-
-/** 'latch' events: reminder = a refused Baseus pen's light is still on after the recording
-    ended; off = that pen reported its microphone off. */
-export interface LatchNotice {
-  kind: 'reminder' | 'off';
-  title: string;
-  hint?: string;
-  pen_label?: string;
-}
-
 /** Per-recording timing (usage recent_sessions[].latency); null where unknown. */
 export interface SessionLatency {
   stop_to_text_ms?: number | null;
@@ -263,14 +240,6 @@ export interface ElevationStatus {
   smoke?: boolean;
 }
 
-/** 'elevated' events: an administrator window dropped a click / scroll / hotkey (first per window). */
-export interface ElevatedNotice {
-  kind: string;
-  process?: string;
-  first?: boolean;
-  message: string;
-}
-
 export interface Binding {
   source: 'vendor' | 'pv60' | 'keyboard';
   fire?: string[];
@@ -394,13 +363,6 @@ export interface ModeEvent {
   source: 'ui' | 'key' | 'hotkey' | 'tray' | 'pending';
   armed: boolean;
   tool: Tool;
-}
-
-export interface LivePartial {
-  session: string;
-  text: string;
-  final: boolean;
-  source?: LiveSource;
 }
 
 export interface Reminder {

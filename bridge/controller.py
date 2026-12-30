@@ -1687,6 +1687,7 @@ class Controller:
         # The same failure again (the five-second re-arm while OpenLess is away): nothing new to say.
         # Each repeat used to pop the capsule's red error card again, 2.8 s of every 5.
         repeat = self.phase == 'error' and self.message == message
+        self._keep_note(message)
         with self.owner_lock:
             if self.phase in ARMED:
                 self.phase = 'error'  # no PV60 press reserves a recording while this one is torn down
@@ -2132,6 +2133,9 @@ class Controller:
             self.backend.cancel()
         except Exception:
             pass
+        if not cancelled and self._keep_note(message):
+            self.session_receiver = None
+            return
         self._finish_metrics(how)
         self._clear_audio(how + ': ' + message)
         self.session_receiver = None
@@ -2145,6 +2149,15 @@ class Controller:
             # 0.14.12 a recording OpenLess cancelled (its Esc works in any window) just vanished.
             self.notify('notice', message)
         self._state('idle', message)
+
+    def _keep_note(self, message):
+        """A note that broke off keeps the words already shown (OpenLess; a built-in engine sends such
+        a result itself). Notes only: in input mode OpenLess may still type them, so twice."""
+        text = self.remote_text.strip()
+        if not text or self.session_id is None or self.session_destination != 'notes' or self.session_test:
+            return False
+        self._backend_event({'type': 'result', 'text': text, 'interrupted': message})
+        return True
 
     def _finish_metrics(self, outcome, text=None):
         if self.speech_meter is not None:
@@ -2349,7 +2362,9 @@ class Controller:
                         self.last_retry = now
                         self._disconnect(reason='pause')
                         self._state("disconnected", "已暂停，麦克风已释放")
-                    if self.phase in ARMED:
+                    # Queued audio first: a look for OpenLess's answer takes up to 31 ms, which let what had
+                    # piled up while it was starting drain hardly faster than new audio came in.
+                    if self.phase in ARMED and (action != 'pcm' or self.commands.empty()):
                         event = self.backend.poll()
                         if event:
                             self._backend_event(event)

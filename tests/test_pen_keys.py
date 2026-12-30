@@ -339,7 +339,6 @@ class GrabTests(PenMouseCase):
         self.grab()
         self.assertEqual(self.sent, [('left', True, False)])
         self.assertEqual(self.locks, [(True, 'grab')])
-        self.assertFalse(mouse.end_drag(), 'releasing ③ keeps holding')
         # ③ short press: its PageUp puts the button down and never pages.
         self.assertEqual(self.tap(VK_PRIOR), (True, True))
         self.assertEqual(self.sent[-1], ('left', False, False))

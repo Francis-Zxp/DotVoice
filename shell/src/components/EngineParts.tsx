@@ -18,10 +18,10 @@ export async function setEngine(patch: Record<string, unknown>): Promise<Prefs |
 }
 
 /** Detected dictation apps and OpenLess's status (read-only probes in the core). */
-export function useEngineData(enabled = true) {
+export function useEngineData() {
   const [hotkeys, setHotkeys] = useState<HotkeyDetect | null>(null);
   const [openless, setOpenless] = useState<OpenLessStatus | null>(null);
-  const [loading, setLoading] = useState(enabled);
+  const [loading, setLoading] = useState(true);
   // A probe that failed (core down, a timeout) is said as such and can be retried: never an
   // endless "正在检测".
   const [failed, setFailed] = useState(false);
@@ -39,11 +39,13 @@ export function useEngineData(enabled = true) {
   }, []);
   // Again once a restarted core is back (meanwhile: failed, not "正在检测").
   useEffect(() => {
-    if (!enabled) return;
     if (coreDown) { setLoading(false); setFailed(true); return; }
     refresh();
     useStore.getState().refreshSecrets();
-  }, [enabled, coreDown, refresh]);
+    // Back from the other app, started or set up meanwhile.
+    window.addEventListener('focus', refresh);
+    return () => window.removeEventListener('focus', refresh);
+  }, [coreDown, refresh]);
   return { hotkeys, openless, loading, failed, refresh };
 }
 
@@ -122,6 +124,8 @@ export function SecretField({ name, label, placeholder = '粘贴 API Key' }: { n
   async function clear() {
     useStore.getState().takeSecrets(await act<SecretStatus>('secret_delete', { name }));
     stop();
+    // The field is open again already, so no effect lets go of this: the next key typed here counts.
+    discarding.current = false;
   }
   // No exit animation on purpose: an exiting copy of the field would keep the typed key in
   // the page for a moment after it was saved. The new view springs in instead.
@@ -222,7 +226,7 @@ function testedWith(kind: 'volc' | 'dashscope' | 'polish') {
 
 /** "测试连接": one short request with the saved settings; the answer shows inline. It belongs to
     those settings: changed (another region, model or key), the answer goes away. */
-export function TestButton({ kind, disabled, children }: { kind: 'volc' | 'dashscope' | 'polish'; disabled?: boolean; children?: ReactNode }) {
+export function TestButton({ kind, children }: { kind: 'volc' | 'dashscope' | 'polish'; children?: ReactNode }) {
   const drafts = useContext(KeyDrafts);
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState<EngineTest | null>(null);
@@ -242,7 +246,7 @@ export function TestButton({ kind, disabled, children }: { kind: 'volc' | 'dashs
   }
   return (
     <div className="test-row" data-test={kind}>
-      <button className="btn btn-sm" disabled={disabled || running} onClick={run}>
+      <button className="btn btn-sm" disabled={running} onClick={run}>
         {running ? <Loader2 size={14} className="animate-spin" /> : <Plug size={14} />}{running ? '正在测试…' : '测试连接'}
       </button>
       <AnimatePresence mode="popLayout" initial={false}>

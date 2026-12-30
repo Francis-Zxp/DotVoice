@@ -1,6 +1,6 @@
 ﻿# Install a built release over the user's running DotVoice (agent, elevated core and interface), then
 # start the new interface, which offers the administrator update. Usage:
-#   pwsh -File tools\install_over_running.ps1 -Version 0.14.15
+#   pwsh -File tools\install_over_running.ps1 -Version 0.14.16
 param([Parameter(Mandatory)][string]$Version)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot

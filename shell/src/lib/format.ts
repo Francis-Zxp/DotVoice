@@ -69,9 +69,9 @@ export function longDuration(seconds: number | null | undefined, days = false) {
 export function ago(seconds: number, now = Date.now() / 1000) {
   const s = Math.max(0, now - seconds);
   if (s < 45) return '刚刚';
-  if (s < 3600) return `${Math.round(s / 60)} 分钟前`;
-  if (s < 86400) return `${Math.round(s / 3600)} 小时前`;
-  return `${Math.round(s / 86400)} 天前`;
+  if (s < 3600) return `${Math.max(1, Math.floor(s / 60))} 分钟前`;
+  if (s < 86400) return `${Math.floor(s / 3600)} 小时前`;
+  return `${Math.floor(s / 86400)} 天前`;
 }
 
 export function timer(ms: number) {

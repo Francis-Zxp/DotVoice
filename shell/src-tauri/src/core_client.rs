@@ -393,8 +393,7 @@ impl<R: Runtime> CoreClient<R> {
                 Err(error) => {
                     self.prefer_agent.store(false, Ordering::SeqCst);
                     *AGENT_ERROR.lock().unwrap() = Some(error.clone());
-                    (self.on_event)(&self.app, "notice", &json!(error));
-                    let _ = self.app.emit("core://event", json!({"event":"notice","data":error}));
+                    (self.on_event)(&self.app, "elevation_notice", &json!(error));
                     if self.remote.lock().unwrap().is_some() { return Err("管理员核心仍在停止，语音暂时暂停；设置仍可使用。".into()); }
                 }
             }

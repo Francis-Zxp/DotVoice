@@ -105,7 +105,7 @@ try {
     if ($live) { throw '请右键托盘图标退出点声，然后重新安装。' }
     if (!$Silent) {
         Add-Type -AssemblyName System.Windows.Forms
-        $choice = [Windows.Forms.MessageBox]::Show("将点声安装到：`n$target`n`n会添加桌面和开始菜单快捷方式，并登记到 Windows 已安装的应用。", '安装点声 0.14.15', 'OKCancel', 'Information')
+        $choice = [Windows.Forms.MessageBox]::Show("将点声安装到：`n$target`n`n会添加桌面和开始菜单快捷方式，并登记到 Windows 已安装的应用。", '安装点声 0.14.16', 'OKCancel', 'Information')
         if ($choice -ne 'OK') { exit 0 }
     }
     New-Item -ItemType Directory -Path $programs -Force | Out-Null
@@ -127,7 +127,7 @@ try {
             Copy-Item -LiteralPath (Join-Path $source $copy[0]) -Destination $copy[1]
         }
         Copy-Item -LiteralPath (Join-Path $source 'installed-files.json') -Destination (Join-Path $target 'installed-files.json')
-        '{"version":"0.14.15","scope":"current-user"}' | Set-Content -LiteralPath (Join-Path $target 'installed.json') -Encoding UTF8
+        '{"version":"0.14.16","scope":"current-user"}' | Set-Content -LiteralPath (Join-Path $target 'installed.json') -Encoding UTF8
         # A place that takes no shortcut (a protected or missing desktop folder) is named, no reason to undo all this.
         $linkNote = ''
         foreach ($folder in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs'))) {
@@ -139,14 +139,22 @@ try {
         New-Item -Path $registryKey -Force | Out-Null
         $powershell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
         $uninstall = '"' + $powershell + '" -NoProfile -ExecutionPolicy Bypass -File "' + (Join-Path $target 'uninstall.ps1') + '"'
-        $props = @{ DisplayName='点声 DotVoice'; DisplayVersion='0.14.15'; Publisher='DotVoice'; InstallLocation=$target; DisplayIcon=(Join-Path $target 'DotVoice.exe'); UninstallString=$uninstall; QuietUninstallString=($uninstall + ' -Silent'); InstallDate=(Get-Date -Format 'yyyyMMdd') }
+        $props = @{ DisplayName='点声 DotVoice'; DisplayVersion='0.14.16'; Publisher='DotVoice'; InstallLocation=$target; DisplayIcon=(Join-Path $target 'DotVoice.exe'); UninstallString=$uninstall; QuietUninstallString=($uninstall + ' -Silent'); InstallDate=(Get-Date -Format 'yyyyMMdd') }
         foreach ($key in $props.Keys) { New-ItemProperty -Path $registryKey -Name $key -Value $props[$key] -PropertyType String -Force | Out-Null }
         foreach ($key in @('NoModify','NoRepair')) { New-ItemProperty -Path $registryKey -Name $key -Value 1 -PropertyType DWord -Force | Out-Null }
     } catch {
-        # Preserve any partial install for diagnosis before restoring the backup.
-        if (Test-Path -LiteralPath $target) { Move-Item -LiteralPath $target -Destination (Join-Path $programs ('DotVoice-incomplete-' + [Guid]::NewGuid().ToString('N'))) }
-        if ($backup) { Move-Item -LiteralPath $backup -Destination $target }
-        throw
+        $reason = $_
+        # Preserve any partial install for diagnosis before restoring the backup. A virus scanner may
+        # hold one of its new files for a moment.
+        $aside = Join-Path $programs ('DotVoice-incomplete-' + [Guid]::NewGuid().ToString('N'))
+        for ($try = 0; (Test-Path -LiteralPath $target) -and $try -lt 20; $try++) {
+            try { Move-Item -LiteralPath $target -Destination $aside } catch { Start-Sleep -Milliseconds 500 }
+        }
+        if ($backup) {
+            if (Test-Path -LiteralPath $target) { throw ($reason.Exception.Message + "`n`n旧版本没能放回原处，完整保留在：`n" + $backup) }
+            Move-Item -LiteralPath $backup -Destination $target
+        }
+        throw $reason
     }
     # The backup only served the rollback above (user data lives in %LOCALAPPDATA%\DotVoice): the old
     # version's own files go. A portable copy had been unpacked here? Its runtime\ (settings, keys, notes)

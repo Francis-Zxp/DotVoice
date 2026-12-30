@@ -4,7 +4,7 @@ use serde_json::json;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::tray::{MouseButton, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, Runtime, Wry};
 
 use crate::core_client::{CoreClient, Origin};
@@ -69,9 +69,9 @@ pub fn set_elevation_failed(app: &AppHandle, failed: bool) {
     let Some(handles) = app.try_state::<TrayHandles>() else { return };
     if handles.elevation_failed.swap(failed, Ordering::SeqCst) == failed { return; }
     if let Some(tray) = app.tray_by_id("main") {
-        if let Ok(last) = handles.last.lock() {
-            let _ = tray.set_tooltip(Some(tooltip(&last.0, failed)));
-        }
+        // Not with `last` held: this waits for the main thread, whose menu and quit wait for `last`.
+        let phase = handles.last.lock().unwrap().0.clone();
+        let _ = tray.set_tooltip(Some(tooltip(&phase, failed)));
     }
 }
 
@@ -145,7 +145,6 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
         .on_tray_icon_event(|tray, event| match event {
             TrayIconEvent::Enter { .. } => crate::rest::soon(tray.app_handle(), "main"),
             TrayIconEvent::DoubleClick { button: MouseButton::Left, .. } => crate::show_main(tray.app_handle()),
-            TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } => {}
             _ => {}
         })
         .build(app)?;

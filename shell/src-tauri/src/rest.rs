@@ -13,11 +13,12 @@
 
 use std::collections::HashMap;
 use std::sync::{Condvar, Mutex};
-use std::time::Duration;
-use tauri::{AppHandle, Manager, Runtime};
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Manager, Runtime, WebviewWindow};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+    ICoreWebView2_19, COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
 };
+use webview2_com::ProcessFailedEventHandler;
 use windows_core::Interface;
 
 /// Closed and opened again within this, a window never rested: nothing is given back only to be
@@ -176,6 +177,24 @@ fn set<R: Runtime>(app: &AppHandle<R>, label: &str, awake: bool) {
             let _ = controller.SetIsVisible(false);
             level(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
         }
+    });
+}
+
+/// A page whose process ended (a crash, no memory left) stays blank until it is told to load again:
+/// the capsule would be gone until DotVoice is restarted.
+/// shortcut: a page that crashes again within 10 s stays blank, retry later if that is ever seen.
+pub fn reload_after_crash<R: Runtime>(window: &WebviewWindow<R>) {
+    let _ = window.with_webview(|view| unsafe {
+        let Ok(core) = view.controller().CoreWebView2() else { return };
+        let mut last: Option<Instant> = None;
+        let handler = ProcessFailedEventHandler::create(Box::new(move |view, args| {
+            let mut kind = Default::default();
+            if let Some(args) = args { args.ProcessFailedKind(&mut kind)?; }
+            if kind != COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED || last.is_some_and(|at| at.elapsed() < DELAY) { return Ok(()); }
+            last = Some(Instant::now());
+            view.map_or(Ok(()), |view| view.Reload())
+        }));
+        let _ = core.add_ProcessFailed(&handler, &mut Default::default());
     });
 }
 

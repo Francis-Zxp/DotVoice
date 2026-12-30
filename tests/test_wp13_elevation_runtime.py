@@ -114,8 +114,10 @@ class RuntimeTests(unittest.TestCase):
                 mock.patch.object(sys, '_MEIPASS', str(bundle), create=True), \
                 mock.patch.object(sys, 'executable', 'C:/protected/core/dotvoice-core.exe'), \
                 mock.patch.object(sys, 'path', paths), \
+                mock.patch.object(protected_runtime, 'redirection_guard') as guard, \
                 mock.patch.object(protected_runtime, 'restrict_dll_search') as dlls:
             self.assertTrue(protected_runtime.secure_startup())
+            guard.assert_called_once_with()  # the real one stays on for the rest of this test process
             self.assertEqual(sys.path, paths)
             self.assertNotIn('PYTHONPATH', env)
             self.assertNotIn('DOTVOICE_CORE', env)

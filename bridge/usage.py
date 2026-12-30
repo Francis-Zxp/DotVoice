@@ -336,12 +336,6 @@ class UsageLedger:
         self.save()
 
     @_locked
-    def motion(self, reduced):
-        self.data['reduced_motion'] = bool(reduced)
-        self.dirty = True
-        self.save()
-
-    @_locked
     def recent_sessions(self):
         return copy.deepcopy(self.data['recent_sessions'])
 

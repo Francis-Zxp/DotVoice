@@ -131,15 +131,15 @@ function DoubaoHint({ show, current }: { show: boolean; current: string }) {
   );
 }
 
-export function EngineCardButton({ kind, title, badge, tagline, viewed, current, failing, status, onClick, compact }: {
+function EngineCardButton({ kind, title, badge, tagline, viewed, current, failing, status, onClick }: {
   kind: EngineKind; title: string; badge?: string; tagline: string; viewed: boolean; current: boolean; failing?: boolean; status: string;
-  onClick: () => void; compact?: boolean;
+  onClick: () => void;
 }) {
   const Icon = ENGINE_ICON[kind];
   return (
-    <button className="engine-card" data-engine={kind} aria-pressed={viewed} data-current={current} data-compact={compact || undefined}
+    <button className="engine-card" data-engine={kind} aria-pressed={viewed} data-current={current}
       style={engineToneVars(kind) as CSSProperties} onClick={onClick}>
-      {viewed && <motion.span layoutId={compact ? 'engine-thumb-c' : 'engine-thumb'} className="engine-thumb" transition={spring.snappy} />}
+      {viewed && <motion.span layoutId="engine-thumb" className="engine-thumb" transition={spring.snappy} />}
       <span className="engine-ico"><Icon size={16} /></span>
       <span className="engine-name">{title}{badge && <span className="engine-badge">{badge}</span>}</span>
       <span className="engine-tag">{tagline}</span>

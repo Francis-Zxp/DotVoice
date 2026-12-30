@@ -168,11 +168,10 @@ export function InfoTip({ text, label }: { text: ReactNode; label: string }) {
   );
 }
 
-export function PageHeader({ eyebrow, title, children, meta }: { eyebrow?: string; title: string; children?: ReactNode; meta?: ReactNode }) {
+export function PageHeader({ title, children, meta }: { title: string; children?: ReactNode; meta?: ReactNode }) {
   return (
     <header className="page-header">
       <div className="min-w-0">
-        {eyebrow && <div className="eyebrow">{eyebrow}</div>}
         <h1 className="page-title">{title}{meta && <span className="page-meta">{meta}</span>}</h1>
       </div>
       {children && <div className="flex shrink-0 items-center gap-2">{children}</div>}
@@ -181,25 +180,12 @@ export function PageHeader({ eyebrow, title, children, meta }: { eyebrow?: strin
 }
 
 /** A section heading inside a page: a small label, an optional hint, actions on the right. */
-export function SectionTitle({ title, hint, children }: { icon?: ReactNode; title: string; hint?: ReactNode; children?: ReactNode }) {
+export function SectionTitle({ title, hint, children }: { title: string; hint?: ReactNode; children?: ReactNode }) {
   return (
     <div className="section-title">
       <h2>{title}</h2>
       {hint && <span className="section-hint">{hint}</span>}
       {children && <span className="ml-auto flex items-center gap-2">{children}</span>}
-    </div>
-  );
-}
-
-/** A key number: small label, a large light figure with its unit, one quiet line under it. */
-export function Stat({ label, value, unit, sub, className = '', style }: {
-  label: ReactNode; value: ReactNode; unit?: ReactNode; sub?: ReactNode; className?: string; style?: CSSProperties;
-}) {
-  return (
-    <div className={`stat ${className}`} style={style}>
-      <div className="stat-label">{label}</div>
-      <div className="stat-value num">{value}{unit != null && <span className="stat-unit">{unit}</span>}</div>
-      {sub && <div className="stat-sub">{sub}</div>}
     </div>
   );
 }
@@ -387,13 +373,17 @@ export function PenGlyph({ size = 18 }: { size?: number }) {
   );
 }
 
-export function TidepoolGlyph({ size = 18 }: { size?: number }) {
-  return (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" aria-hidden="true">
-      <circle cx="12" cy="12" r="8.6" />
-      <path d="M7.4 12.4c1.1-2.4 2.2-2.4 3.1 0s2 2.4 3.1 0 2-2.4 3 0" />
-    </svg>
-  );
+/** Drawn again when the hour has changed: 今天, 昨天 and the greeting are read from the clock, and the
+    window may have stood open, or in the tray, since yesterday. */
+export function useHour() {
+  const [hour, setHour] = useState(() => Math.floor(Date.now() / 3600000));
+  useEffect(() => {
+    const look = () => setHour(Math.floor(Date.now() / 3600000));
+    const timer = window.setInterval(look, 300000);
+    document.addEventListener('visibilitychange', look);
+    return () => { clearInterval(timer); document.removeEventListener('visibilitychange', look); };
+  }, []);
+  return hour;
 }
 
 export function useMedia(query: string) {

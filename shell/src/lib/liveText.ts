@@ -10,12 +10,8 @@ export function asSource(source: unknown): LiveSource | null {
   return isAccurate(source) ? source : null;
 }
 
-export function liveTextShown(source: unknown): boolean {
-  return isAccurate(source);
-}
-
 export function visibleLiveText(text: string, source: unknown): string {
-  return text && liveTextShown(source) ? text : '';
+  return text && isAccurate(source) ? text : '';
 }
 
 export interface Live { text: string; source: LiveSource | null }

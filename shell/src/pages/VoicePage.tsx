@@ -4,7 +4,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { MODE_ICON } from '../components/Chrome';
-import { Empty, Glass, LiquidSurface, spring, StateMark, Tip, useMedia, useReducedMotion } from '../components/ui';
+import { Empty, Glass, LiquidSurface, spring, StateMark, Tip, useHour, useMedia, useReducedMotion } from '../components/ui';
 import { LENS } from '../lib/liquidGlass';
 import { VoiceScore, type ScoreStage } from '../components/VoiceScore';
 import { shell } from '../lib/bridge';
@@ -45,6 +45,7 @@ type MicPhase = ReturnType<typeof micPhase>;
 
 /** `onNotes`: show the notes page, with one note when it was clicked. */
 export function VoicePage({ onNotes }: { onNotes?: (id?: string) => void }) {
+  useHour();
   const state = useStore((s) => s.state);
   const mode = useStore((s) => s.mode);
   const result = useStore((s) => s.result);
@@ -450,6 +451,7 @@ function ModeCard({ compact }: { compact: boolean }) {
 }
 
 function RecentNotes({ onOpen }: { onOpen?: (id?: string) => void }) {
+  useHour();
   const notes = useStore((s) => s.notes);
   const loaded = useStore((s) => s.notesLoaded);
   // The column below the mode card is the notes': as many as fit, the last ones fading out.

@@ -13,8 +13,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_CANCELLED, HANDLE, HWND, WAIT_OBJECT_0,
 };
-#[cfg(test)]
-use windows_sys::Win32::Globalization::{MultiByteToWideChar, WideCharToMultiByte, CP_OEMCP};
 use windows_sys::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSidToSidW};
 use windows_sys::Win32::Security::{
     DuplicateTokenEx, GetTokenInformation, SecurityImpersonation, SetTokenInformation, TokenElevation, TokenElevationType, TokenElevationTypeLimited,
@@ -105,154 +103,10 @@ impl TaskOp {
 
 // -- pure parts (unit-tested) ---------------------------------------------------------
 
-#[cfg(test)]
-fn xml_escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
-#[cfg(test)]
-fn xml_unescape(text: &str) -> String {
-    text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
-}
-
-/// The logon task. Battery and time limits are off (a laptop on battery, a PC up for
-/// weeks); priority 4 is a normal process (the scheduler's default 7 is below normal).
-#[cfg(test)]
-fn task_xml(exe: &Path, sid: &str) -> String {
-    let command = xml_escape(&exe.to_string_lossy());
-    let folder = xml_escape(&exe.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default());
-    let sid = xml_escape(sid);
-    format!(
-        r#"<?xml version="1.0" encoding="UTF-16"?>
-<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo>
-    <Author>DotVoice</Author>
-    <Description>点声 DotVoice：登录 Windows 时以管理员身份在后台启动，让模拟点击和输入也能用于以管理员权限运行的窗口。在点声 设置 → 通用 → 兼容管理员权限窗口 关闭，或卸载点声，会删除此任务。</Description>
-    <URI>\{name}</URI>
-  </RegistrationInfo>
-  <Triggers>
-    <LogonTrigger>
-      <Enabled>true</Enabled>
-      <UserId>{sid}</UserId>
-      <Delay>PT5S</Delay>
-    </LogonTrigger>
-  </Triggers>
-  <Principals>
-    <Principal id="Author">
-      <UserId>{sid}</UserId>
-      <LogonType>InteractiveToken</LogonType>
-      <RunLevel>HighestAvailable</RunLevel>
-    </Principal>
-  </Principals>
-  <Settings>
-    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
-    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
-    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
-    <AllowHardTerminate>true</AllowHardTerminate>
-    <StartWhenAvailable>false</StartWhenAvailable>
-    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
-    <IdleSettings>
-      <StopOnIdleEnd>false</StopOnIdleEnd>
-      <RestartOnIdle>false</RestartOnIdle>
-    </IdleSettings>
-    <AllowStartOnDemand>true</AllowStartOnDemand>
-    <Enabled>true</Enabled>
-    <Hidden>false</Hidden>
-    <RunOnlyIfIdle>false</RunOnlyIfIdle>
-    <WakeToRun>false</WakeToRun>
-    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
-    <Priority>4</Priority>
-  </Settings>
-  <Actions Context="Author">
-    <Exec>
-      <Command>{command}</Command>
-      <Arguments>{hidden} {from_task}</Arguments>
-      <WorkingDirectory>{folder}</WorkingDirectory>
-    </Exec>
-  </Actions>
-</Task>
-"#,
-        name = xml_escape(TASK_NAME),
-        hidden = HIDDEN,
-        from_task = FROM_TASK,
-    )
-}
-
-/// schtasks /XML wants UTF-16 (little endian, with a byte order mark).
-#[cfg(test)]
-fn utf16_file(text: &str) -> Vec<u8> {
-    let mut bytes = vec![0xFF, 0xFE];
-    for unit in text.encode_utf16() {
-        bytes.extend_from_slice(&unit.to_le_bytes());
-    }
-    bytes
-}
-
-#[cfg(test)]
-fn element(xml: &str, name: &str) -> Option<String> {
-    let open = format!("<{name}>");
-    let close = format!("</{name}>");
-    let start = xml.find(&open)? + open.len();
-    let end = start + xml[start..].find(&close)?;
-    Some(xml_unescape(xml[start..end].trim()))
-}
-
-/// The task's program (`<Command>`), as `schtasks /Query /XML` prints it.
-#[cfg(test)]
-fn task_command(xml: &str) -> Option<String> {
-    element(xml, "Command").map(|c| c.trim_matches('"').to_string()).filter(|c| !c.is_empty())
-}
-
 pub fn same_path(a: &str, b: &Path) -> bool {
     let norm = |s: &str| s.trim().trim_matches('"').replace('/', "\\").trim_end_matches('\\').to_lowercase();
     norm(a) == norm(&b.to_string_lossy())
 }
-
-/// What the query printed (None: no such task) says about this DotVoice.exe.
-#[cfg(test)]
-fn classify(xml: Option<&str>, exe: &Path) -> TaskState {
-    match xml.and_then(task_command) {
-        None => TaskState::Missing,
-        Some(command) if same_path(&command, exe) => TaskState::Ours,
-        Some(command) => TaskState::Other(command),
-    }
-}
-
-/// As [`classify`], for a query printed through a code page that turns what it cannot show
-/// into '?' (an English system, a Chinese user name): `lossy` makes the same trip with this
-/// exe's path. '?' is never part of a real path.
-#[cfg(test)]
-fn classify_printed(xml: Option<&str>, exe: &Path, lossy: impl Fn(&str) -> String) -> TaskState {
-    match classify(xml, exe) {
-        TaskState::Other(command) if command.contains('?') && same_path(&command, Path::new(&lossy(&exe.to_string_lossy()))) => {
-            TaskState::Ours
-        }
-        state => state,
-    }
-}
-
-/// Should a fresh, first instance hand over to the elevated task? `task` (a schtasks
-/// query, ~60 ms) runs only for an administrator account that is not elevated yet.
-#[cfg(test)]
-fn classify_installations(xml: Option<&str>, exe: &Path, protected: Option<&Path>, source: Option<&Path>) -> TaskState {
-    for candidate in [Some(exe), protected, source].into_iter().flatten() {
-        if classify_printed(xml, candidate, oem_lossy) == TaskState::Ours { return TaskState::Ours; }
-    }
-    classify_printed(xml, exe, oem_lossy)
-}
-
-fn relaunch_uses_medium(elevated: bool) -> bool { elevated }
 
 fn medium_environment(token: HANDLE, create: impl FnOnce(HANDLE, bool) -> Result<Vec<u16>, AdminError>) -> Result<Vec<u16>, AdminError> {
     let block = create(token, false)?;
@@ -521,45 +375,6 @@ fn schtasks() -> Command {
     command.creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null()).stderr(Stdio::null());
     crate::protected::sanitize_command(&mut command);
     command
-}
-
-/// schtasks prints in the console (OEM) code page: GBK on a Chinese system.
-#[cfg(test)]
-fn decode_oem(bytes: &[u8]) -> String {
-    if bytes.starts_with(&[0xFF, 0xFE]) {
-        let units: Vec<u16> = bytes[2..].chunks_exact(2).map(|p| u16::from_le_bytes([p[0], p[1]])).collect();
-        return String::from_utf16_lossy(&units);
-    }
-    if bytes.is_empty() || bytes.len() > i32::MAX as usize {
-        return String::new();
-    }
-    unsafe {
-        let len = MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), bytes.len() as i32, null_mut(), 0);
-        if len <= 0 {
-            return String::from_utf8_lossy(bytes).into_owned();
-        }
-        let mut units = vec![0u16; len as usize];
-        MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), bytes.len() as i32, units.as_mut_ptr(), len);
-        String::from_utf16_lossy(&units)
-    }
-}
-
-/// `text` after a trip through the OEM code page, as schtasks prints it.
-#[cfg(test)]
-fn oem_lossy(text: &str) -> String {
-    let units: Vec<u16> = text.encode_utf16().collect();
-    if units.is_empty() || units.len() > i32::MAX as usize {
-        return text.to_string();
-    }
-    unsafe {
-        let len = WideCharToMultiByte(CP_OEMCP, 0, units.as_ptr(), units.len() as i32, null_mut(), 0, null(), null_mut());
-        if len <= 0 {
-            return text.to_string();
-        }
-        let mut bytes = vec![0u8; len as usize];
-        WideCharToMultiByte(CP_OEMCP, 0, units.as_ptr(), units.len() as i32, bytes.as_mut_ptr(), len, null(), null_mut());
-        decode_oem(&bytes)
-    }
 }
 
 pub fn exe() -> Option<PathBuf> {
@@ -831,7 +646,7 @@ pub fn start_medium(exe: &Path, args: &[String]) -> Result<HANDLE, AdminError> {
 pub fn spawn_relauncher(how: Relaunch) -> Result<(), String> {
     let program = crate::protected::source_root().map(|p|p.join("DotVoice.exe")).filter(|p|p.is_file()).or_else(exe).ok_or("找不到点声程序路径")?;
     let args = relaunch_args(std::process::id(), how);
-    if relaunch_uses_medium(token().elevated) {
+    if token().elevated {
         let handle = start_medium(&program, &args).map_err(|_| "无法安排普通权限重启".to_string())?;
         unsafe { CloseHandle(handle); }
         return Ok(());
@@ -1184,73 +999,6 @@ mod tests {
     }
 
     #[test]
-    fn the_task_runs_this_exe_hidden_as_administrator_at_this_users_logon() {
-        let exe = Path::new(r"C:\Users\张三 & Co\AppData\Local\Programs\DotVoice\DotVoice.exe");
-        let xml = task_xml(exe, SID);
-        assert!(xml.starts_with(r#"<?xml version="1.0" encoding="UTF-16"?>"#));
-        assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
-        assert!(xml.contains("<LogonType>InteractiveToken</LogonType>"));
-        assert_eq!(xml.matches(&format!("<UserId>{SID}</UserId>")).count(), 2, "trigger and principal: this user only");
-        assert!(xml.contains(r"<Command>C:\Users\张三 &amp; Co\AppData\Local\Programs\DotVoice\DotVoice.exe</Command>"));
-        assert!(xml.contains("<Arguments>--hidden --elevated-task</Arguments>"));
-        assert!(xml.contains(r"<WorkingDirectory>C:\Users\张三 &amp; Co\AppData\Local\Programs\DotVoice</WorkingDirectory>"));
-        assert!(xml.contains(r"<URI>\DotVoice (管理员)</URI>"));
-        for setting in [
-            "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>",
-            "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>",
-            "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>",
-            "<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>",
-            "<Priority>4</Priority>",
-            "<StopOnIdleEnd>false</StopOnIdleEnd>",
-        ] {
-            assert!(xml.contains(setting), "missing {setting}");
-        }
-        assert!(!xml.contains(" & "), "every ampersand is escaped");
-        // What schtasks /Query /XML prints back is recognised as ours.
-        assert_eq!(task_command(&xml).as_deref(), Some(r"C:\Users\张三 & Co\AppData\Local\Programs\DotVoice\DotVoice.exe"));
-        assert_eq!(classify(Some(&xml), exe), TaskState::Ours);
-    }
-
-    #[test]
-    fn the_task_file_is_utf16_with_a_byte_order_mark() {
-        let bytes = utf16_file("<a>点声</a>");
-        assert_eq!(&bytes[..2], &[0xFF, 0xFE]);
-        let units: Vec<u16> = bytes[2..].chunks_exact(2).map(|p| u16::from_le_bytes([p[0], p[1]])).collect();
-        assert_eq!(String::from_utf16(&units).unwrap(), "<a>点声</a>");
-        assert_eq!(decode_oem(&bytes), "<a>点声</a>");
-    }
-
-    #[test]
-    fn a_queried_task_is_ours_only_for_this_exe() {
-        let exe = Path::new(r"C:\Users\A\AppData\Local\Programs\DotVoice\DotVoice.exe");
-        let printed = "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\r\n<Task>\r\r\n  <Actions Context=\"Author\">\r\r\n    <Exec>\r\r\n      <Command>\"c:/users/a/appdata/local/programs/dotvoice/DOTVOICE.EXE\"</Command>\r\r\n      <Arguments>--hidden --elevated-task</Arguments>\r\r\n    </Exec>\r\r\n  </Actions>\r\r\n</Task>";
-        assert_eq!(classify(Some(printed), exe), TaskState::Ours, "case, quotes and slashes do not matter");
-        let moved = printed.replace("c:/users/a/appdata/local/programs/dotvoice", r"D:\Portable\DotVoice");
-        assert_eq!(classify(Some(&moved), exe), TaskState::Other(r"D:\Portable\DotVoice/DOTVOICE.EXE".into()));
-        assert_eq!(classify(None, exe), TaskState::Missing);
-        assert_eq!(classify(Some("<Task><Command></Command></Task>"), exe), TaskState::Missing);
-    }
-
-    #[test]
-    fn a_task_printed_through_a_lossy_code_page_is_still_ours() {
-        // An English system (OEM 437) prints a Chinese user name as '?'.
-        let lossy = |s: &str| s.chars().map(|c| if c.is_ascii() { c } else { '?' }).collect::<String>();
-        let exe = Path::new(r"C:\Users\张三\AppData\Local\Programs\DotVoice\DotVoice.exe");
-        let printed = lossy(&task_xml(exe, SID));
-        let seen = r"C:\Users\??\AppData\Local\Programs\DotVoice\DotVoice.exe";
-        assert_eq!(classify(Some(&printed), exe), TaskState::Other(seen.into()));
-        assert_eq!(classify_printed(Some(&printed), exe, lossy), TaskState::Ours);
-        // Another copy stays another copy, '?' or not.
-        assert_eq!(classify_printed(Some(&printed), Path::new(r"D:\点声\DotVoice.exe"), lossy), TaskState::Other(seen.into()));
-        let moved = lossy(&task_xml(Path::new(r"D:\Portable\DotVoice.exe"), SID));
-        assert_eq!(classify_printed(Some(&moved), exe, lossy), TaskState::Other(r"D:\Portable\DotVoice.exe".into()));
-        assert_eq!(classify_printed(None, exe, lossy), TaskState::Missing);
-        // The real trip leaves an ASCII path as it is, in any OEM code page.
-        let plain = r"C:\Program Files\DotVoice\DotVoice.exe";
-        assert_eq!(oem_lossy(plain), plain);
-    }
-
-    #[test]
     fn no_elevate_disables_every_automatic_retry_for_the_process() {
         let recovery = args(&["DotVoice.exe", NO_ELEVATE, HIDDEN]);
         for _ in 0..5 {
@@ -1296,21 +1044,6 @@ mod tests {
         assert_eq!(helper_params(TaskOp::Create, SID), format!("--elevation-task create {SID}"));
         assert_eq!(helper_params(TaskOp::Delete, SID), format!("--elevation-task delete {SID}"));
         assert_eq!(relaunch_args(42, Relaunch::Normal), args(&["--relaunch", "42", "normal"]));
-    }
-
-    #[test]
-    fn protected_and_per_user_instances_recognise_the_same_task() {
-        let source = Path::new(r"C:\Users\A\AppData\Local\Programs\DotVoice\DotVoice.exe");
-        let protected = Path::new(r"C:\Program Files\DotVoice\DotVoice.exe");
-        assert_eq!(classify_installations(Some(&task_xml(protected, SID)), source, Some(protected), Some(source)), TaskState::Ours);
-        assert_eq!(classify_installations(Some(&task_xml(source, SID)), protected, Some(protected), Some(source)), TaskState::Ours);
-        assert!(matches!(classify_installations(Some(&task_xml(Path::new(r"C:\Unknown\DotVoice.exe"), SID)), source, Some(protected), Some(source)), TaskState::Other(_)));
-    }
-
-    #[test]
-    fn an_elevated_relauncher_cannot_inherit_high_integrity_into_the_source_copy() {
-        assert!(relaunch_uses_medium(true), "source executable must run with the linked medium token");
-        assert!(!relaunch_uses_medium(false));
     }
 
     #[test]

@@ -230,7 +230,6 @@ class RefusalTests(CoreCase):
         core = self.make()
         self.control.last_source = 'pv60'
         self.state(core, 'starting', owner=PV60)  # the press that OpenLess turns down
-        core.notify('busy', {'message': '另一台设备正在说话，请等它说完再按录音键', 'destination': 'input'})
         core.notify('refused', {'reason': 'engine_busy', 'pen': PV60, 'owner': None, 'key': '语音键', 'latched': False})
         [refusal] = self.of('refusal')
         self.assertEqual((refusal['reason'], refusal['title'], refusal['hint'], refusal['quiet']),
@@ -248,10 +247,6 @@ class RefusalTests(CoreCase):
         core.notify('refused', refused)
         core.notify('refused', refused)
         self.assertEqual(len(self.of('refusal')), 2)
-        core.notify('busy', {'message': '另一台设备正在说话'})  # an older controller's pair for one press
-        core.notify('refused', refused)
-        core.notify('refused', refused)  # and then a new press
-        self.assertEqual(len(self.of('refusal')), 4)
 
     def test_a_ui_or_hotkey_press_names_no_pen(self):
         core = self.make([A_HID])

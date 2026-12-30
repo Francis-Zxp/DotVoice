@@ -2,8 +2,8 @@
 
 客户端从 `https://api.github.com/repos/Francis-Zxp/DotVoice/releases/latest` 读取正式发行版。推送源码本身不会通知用户；发布完成且有对应 Windows 下载包后才会触发更新提醒。
 
-1. 更新应用版本：Python Core、前端 package.json / mock、Tauri Cargo.toml / Cargo.lock 的 dotvoice 项、tauri.conf.json、build.ps1、package_release.py、安装器。不要替换依赖项的版本。把本版说明写到 `docs/releases/RELEASE_<版本>.md`，在 `build.ps1` 中更新复制来源，安装包内仍放在 `DotVoice/` 根目录。在 `tools/package_release.py` 的源码清单中追加新路径，保留历版说明。
-2. 安装锁定依赖后运行 `tools/collect_licenses.py`，检查第三方版本与原文清单。运行 Python、前端、Rust 和相关界面回归；构建后运行 `DotVoice.exe --smoke`。真实设备验收与模拟测试分开记录。
+1. 更新应用版本：Python Core、前端 package.json / mock、Tauri Cargo.toml / Cargo.lock 的 dotvoice 项、tauri.conf.json、build.ps1、package_release.py、安装器。不要替换依赖项的版本。把本版说明写到 `docs/releases/RELEASE_<版本>.md`，在 `build.ps1` 中更新复制来源，安装包内仍放在 `DotVoice/` 根目录。保留历版说明（`tools/package_release.py` 会自动收入全部说明）。
+2. 安装锁定依赖后运行 `tools/collect_licenses.py`，检查第三方版本与原文清单。运行 Python、前端、Rust 和相关界面回归；构建后运行 `DotVoice.exe --smoke` 和 `node shell/tools/crash-check.mjs <DotVoice.exe>`（先后运行，两者共用自检的单实例标识）。真实设备验收与模拟测试分开记录。
 3. 运行 `build.ps1` 和 `tools/package_release.py`。确认 Windows ZIP 内 `installed-files.json` 的所有 SHA-256，确认没有 runtime、笔记、密钥、调试录音或用户参考图片。
 4. 推送代码并等待 GitHub Checks 通过。创建版本标签 `v<版本>`，先创建草稿 Release，上传以下三个完整资产，再取消草稿并设为 Latest：
    - `DotVoice-<版本>-windows-x64.zip`

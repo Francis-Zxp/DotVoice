@@ -69,7 +69,7 @@ class UpgradeTests(unittest.TestCase):
             path.mkdir()
         self.target = self.programs / 'DotVoice'
 
-    def install(self, package=None):
+    def install(self, package=None, stubs=''):
         package = package or self.package
         script = (ROOT / 'installer/install.ps1').read_text(encoding='utf-8-sig')
         for old, new in REPLACED:
@@ -77,7 +77,7 @@ class UpgradeTests(unittest.TestCase):
             script = script.replace(old, new)
         marker = "$ErrorActionPreference = 'Stop'\n"
         self.assertIn(marker, script)
-        (package / 'install.ps1').write_text(script.replace(marker, marker + STUBS, 1), encoding='utf-8-sig')
+        (package / 'install.ps1').write_text(script.replace(marker, marker + STUBS + stubs, 1), encoding='utf-8-sig')
         return subprocess.run([POWERSHELL, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', str(package / 'install.ps1'), '-Silent'],
                               capture_output=True, timeout=120, env={**os.environ, 'PSModulePath': MODULES, 'LOCALAPPDATA': str(self.data),
                                                                      'DV_PROGRAMS': str(self.programs), 'DV_LINKS': str(self.links)})
@@ -132,6 +132,23 @@ class UpgradeTests(unittest.TestCase):
         self.installed(self.install())
         self.assertEqual(tree(self.data / 'DotVoice' / 'runtime'), ['prefs.json'])
         self.assertEqual(self.backups(), [])
+
+    def test_a_failed_upgrade_brings_the_old_version_back_past_a_held_file(self):
+        # A scanner holds a new file while the registry step fails: up to 0.14.15 the old version stayed in
+        # its backup folder and the message named the held file, not the reason.
+        hold = ("function New-ItemProperty { $global:held = [IO.File]::Open((Join-Path $target 'README.md'), 'Open', 'Read', 'Read'); throw 'registry refused' }\n"
+                "function Start-Sleep { %s }\n")
+        payload(self.package / 'DotVoice', 'new')
+        for released, sleep in ((True, '$global:held.Dispose()'), (False, '')):
+            with self.subTest(released=released):
+                payload(self.target, 'old')
+                result = self.install(stubs=hold % sleep)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b'registry refused', result.stdout + result.stderr)
+                backup = [p for p in self.backups() if p.name.startswith('DotVoice-backup-')]
+                old, = [self.target] if released else backup
+                self.assertEqual((old / 'DotVoice.exe').read_text(encoding='utf-8'), 'DotVoice.exe old')
+                self.assertEqual(len(backup), 0 if released else 1)
 
     # -- 0.14.14: the shortcuts ------------------------------------------------------------------------------
     def shortcut(self, change=''):

@@ -9,11 +9,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from bridge.engines import hotkey  # noqa: E402
 from bridge.engines.hotkey import (  # noqa: E402
     KEYEVENTF_EXTENDEDKEY as EXT, KEYEVENTF_KEYUP as UP, PROFILES, ExternalAppOnly, HotkeyBackend,
-    HotkeyError, KeysStuck, Profile, custom_profile, detect, format_combo, get_profile, key_input,
+    HotkeyError, KeysStuck, Profile, custom_profile, format_combo, get_profile, key_input,
     parse_combo, scan, send_keys_scan)
 
 NAMES = {(vk, sc, ext): name for name, (vk, sc, ext) in hotkey.KEYS.items()}
 CJK = '[\u4e00-\u9fff]'
+
+
+def detect(**kwargs):
+    """Profile ids whose app is installed or running (and not known to be too old)."""
+    found = scan(**kwargs)
+    return [profile_id for profile_id in PROFILES if profile_id in found
+            and (found[profile_id]['installed'] or found[profile_id]['running'])
+            and found[profile_id]['supported'] is not False]
 
 
 class Keyboard:

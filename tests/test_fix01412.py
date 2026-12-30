@@ -412,7 +412,7 @@ class MicrophoneGoneTests(CoreCase):
         core, control, captures = self.start(backend)
         captures[-1].error('这支笔的接收器已拔出')
         wait_for(lambda: control.phase == 'error')
-        self.assertIn('cancel', backend.calls)
+        wait_for(lambda: 'cancel' in backend.calls)  # comes just after the phase
 
 
 class StuckMicrophoneTests(unittest.TestCase):

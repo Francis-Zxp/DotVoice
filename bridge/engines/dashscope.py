@@ -48,11 +48,6 @@ DEFAULT_MODEL = 'fun-asr-realtime'
 AUTO_HINTS = ['zh']
 AUTO_HINT_MODELS = re.compile(r'fun-asr-realtime(-[0-9-]+)?$')
 _hints_refused = set()   # models whose task failed on the automatic hint in this process
-MODELS = {
-    'fun-asr-realtime': 'Fun-ASR 实时识别（推荐）',
-    'fun-asr-realtime-2026-02-28': 'Fun-ASR 实时识别（2026-02-28 快照）',
-    'paraformer-realtime-v2': 'Paraformer 实时识别 v2',
-}
 REGIONS = {
     'cn': ('wss://dashscope.aliyuncs.com/api-ws/v1/inference',
            'wss://{workspace}.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference'),

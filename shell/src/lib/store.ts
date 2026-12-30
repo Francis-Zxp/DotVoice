@@ -4,7 +4,7 @@ import { keptToast } from './elevation';
 import { asSource, nextLive } from './liveText';
 import type {
   NoteList,
-  AppUpdate, Bindings, CoreState, Device, DeviceId, DevicePreference, EngineInfo, LearnProgress, LiveSource, Mode, ModeEvent, Note, PenInstance, Prefs,
+  AppUpdate, Bindings, CoreState, Device, DeviceId, DevicePreference, EngineInfo, LearnProgress, LiveSource, Mode, Note, PenInstance, Prefs,
   ProbeEvent, Reminder, Result, SecretStatus, Snapshot, Tidepool, Tool, Usage, WizardResult,
 } from './types';
 
@@ -64,7 +64,6 @@ interface Store {
   liveText: string;
   /** Who wrote liveText; pages show it through lib/liveText. */
   liveSource: LiveSource | null;
-  liveFinal: boolean;
   reminder: Reminder | null;
   appUpdate: AppUpdate | null;
   notes: Note[];
@@ -76,10 +75,8 @@ interface Store {
   prefsWarning: string;
   learn: LearnProgress | null;
   probe: ProbeEvent[];
-  airmouseActive: boolean;
   smoke: boolean;
   notices: Notice[];
-  lastModeEvent: ModeEvent | null;
   /** The speech engine in use (an older core: always OpenLess). */
   engine: EngineInfo;
   /** Saved keys, masked; loaded on demand (settings, wizard). Never the values. */
@@ -121,6 +118,9 @@ export function micAt(s: Pick<Store, 'state' | 'micAt'>, next: CoreState) {
   if (next.phase !== 'recording' || next.mic === 'warming' || next.mic === 'slow') return null;
   return s.state.phase === 'recording' && s.micAt != null ? s.micAt : Date.now();
 }
+
+/* A core that is gone records nothing: no pen goes on saying 正在录音 beside the banner. */
+const nobodyRecords = (s: Store) => ({ instances: s.instances.map((pen) => ({ ...pen, active: false })), tidepool: { ...s.tidepool, recording: false } });
 
 /** What a 'core_exit' says: the shell's message (the core's own reason when it gave one), else
     whether the shell restarts it by itself. */
@@ -167,7 +167,6 @@ export const useStore = create<Store>((set, get) => ({
   result: null,
   liveText: '',
   liveSource: null,
-  liveFinal: false,
   reminder: null,
   appUpdate: null,
   notes: [],
@@ -177,10 +176,8 @@ export const useStore = create<Store>((set, get) => ({
   prefsWarning: '',
   learn: null,
   probe: [],
-  airmouseActive: false,
   smoke: false,
   notices: [],
-  lastModeEvent: null,
   engine: OPENLESS_ENGINE,
   secrets: null,
   secretsRev: 0,
@@ -275,7 +272,6 @@ export const useStore = create<Store>((set, get) => ({
       liveSource: s.live_text ? asSource(s.live_source) : null,
       reminder: s.reminder ?? null,
       appUpdate: s.app_update ?? null,
-      airmouseActive: s.airmouse_active,
       engine: s.engine ?? OPENLESS_ENGINE,
       prefsWarning: s.prefs_warning ?? '',
       smoke: s.smoke,
@@ -307,7 +303,6 @@ function handle(event: string, data: any) {
         // A new recording starts with an empty live transcript.
         liveText: data.phase === 'starting' ? '' : s.liveText,
         liveSource: data.phase === 'starting' ? null : s.liveSource,
-        liveFinal: data.phase === 'starting' ? false : s.liveFinal,
         result: data.phase === 'starting' ? null : s.result,
       }));
       break;
@@ -318,11 +313,11 @@ function handle(event: string, data: any) {
       useStore.setState((s) => {
         const current = { text: s.liveText, source: s.liveSource };
         const live = nextLive(current, String(data.text ?? ''), data.source);
-        return live === current ? {} : { liveText: live.text, liveSource: live.source, liveFinal: !!data.final };
+        return live === current ? {} : { liveText: live.text, liveSource: live.source };
       });
       break;
     case 'mode':
-      useStore.setState({ mode: data.value, pendingMode: data.pending, lastModeEvent: data, tool: data.tool ?? store.tool });
+      useStore.setState({ mode: data.value, pendingMode: data.pending, tool: data.tool ?? store.tool });
       break;
     case 'tool':
       useStore.setState({ tool: data.tool });
@@ -410,12 +405,12 @@ function handle(event: string, data: any) {
       // The shell says why when the core gave a reason (its 'fatal' before it exited).
       const text = coreExitText(data);
       useStore.setState((s) => ({ coreDown: text, coreRestarting: !!data?.restarting, state: { phase: 'error', message: text },
-        phaseAt: phaseAt(s, { phase: 'error', message: text }), micAt: null, liveFinal: false }));
+        phaseAt: phaseAt(s, { phase: 'error', message: text }), micAt: null, ...nobodyRecords(s) }));
       break;
     }
     case 'fatal':
       useStore.setState((s) => ({ coreDown: String(data), coreRestarting: false, state: { phase: 'error', message: String(data) },
-        phaseAt: phaseAt(s, { phase: 'error', message: '' }), micAt: null }));
+        phaseAt: phaseAt(s, { phase: 'error', message: '' }), micAt: null, ...nobodyRecords(s) }));
       break;
   }
 }

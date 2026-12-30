@@ -44,7 +44,7 @@ from .updates import UpdateWatch
 from .tidepool import CANCEL_FAILED, CANCEL_UNCONFIRMED, TidepoolAdapter
 from .usage import UsageLedger
 
-VERSION = '0.14.15'
+VERSION = '0.14.16'
 BUSY = ('starting', 'recording', 'processing')
 RESTORE_QUIET = 90  # s: restoring the voice at logon, failed connects make no error cue
 # s between tries to restore it when Tidepool cannot be paused for it yet (随拿随用 off; its receiver
@@ -59,7 +59,6 @@ MODES = ('input', 'notes', 'present')
 TOOLS = ('laser', 'spotlight', 'magnifier', 'mouse')
 ZOOMS = (125, 150, 200, 250, 300, 400)  # magnifier steps for the pen's volume keys, percent
 TOOL_PREVIEW = 3.0
-DOUBLE_CLICK = .6
 KEY_LOG = 600  # recent key edges kept for diagnosis (codes and times only)
 # ⑤ quick tap (no hold), key log 2026-10-05: a left click in input / notes modes; two within
 # AIR_DOUBLE_WINDOW are a double-click there, and the next pointer tool in present mode.
@@ -73,7 +72,6 @@ HOLD_KEY_MAX = 90      # s: likewise for ⑧ (68 held, 69 lost): annotation pen 
 PV60_REFRESH = 10      # s: the device page's PV60 times are sent again at most this often
 # -- refused presses (controller 'refused' -> 'refusal' for the capsule) ------------------
 BUSY_CUE_GAP = 1.2     # s: the 'busy' cue at most this often, however often a pen is pressed
-ENGINE_BUSY_SAME = .5  # s: an OpenLess "busy" told twice for one press ('busy' and 'refused') is one
 MIC_OFF_SAME_PRESS = .3  # s: a 'mic_off' and a 'latch_off' this close are one press (another pen's is not)
 LATCH_HINT = 'BS-OH085 笔灯在闪，再按一下 ⑥ 可熄灭'
 PEN_KEYS = {'baseus': '⑥', 'pv60': '语音键'}
@@ -435,7 +433,6 @@ class Core:
         self.latch_reminder = False   # one was refused during a recording: remind when that has ended
         self.busy_cue_at = float('-inf')
         self.cue_lock = threading.Lock()  # the busy cue's decision and its rate limit, from any thread
-        self.engine_busy_at = {}           # 'busy' / 'refused' -> when OpenLess busy last came that way
         self.mic_off_at = float('-inf')
         self.start_cued = False       # this recording's start cue has played
         self.slow_runs = []           # stop -> text (ms) of the OpenLess recordings in a row that looked slow
@@ -623,11 +620,6 @@ class Core:
     def notify(self, kind, value):
         if kind == 'refused' and isinstance(value, dict) and value.get('reason'):
             self._refusal(value)  # a pen's press refused: {reason, pen, owner, key, latched}
-            return
-        if kind == 'busy':
-            # OpenLess serves one session at a time and another device (Tidepool, or another
-            # client) is talking: this press is refused like any other. The connection stays up.
-            self._refusal({'reason': 'engine_busy'}, 'busy')
             return
         if kind == 'latch_off':
             self._latch_off(value if isinstance(value, dict) else {})
@@ -932,26 +924,14 @@ class Core:
         """A recording is starting, running or collecting its tail: say nothing out loud."""
         return self.state.get('phase') in ('starting', 'recording')
 
-    def _refusal(self, value, kind='refused'):
+    def _refusal(self, value):
         """A press that started nothing (controller 'refused', OpenLess busy, a quick note): the
         capsule says who records and what to do; the 'busy' cue only when nobody records (it must
         never reach a pen microphone), at most every BUSY_CUE_GAP. OpenLess busy is someone else
-        talking: never a cue. Any thread. `kind`: the controller notification it came as
-        ('refused' / 'busy')."""
+        talking: never a cue. Any thread."""
         reason = value.get('reason')
         if reason == 'key_test':
             return  # the setup wizard tests the keys and shows the press itself
-        now = time.monotonic()
-        paired = False
-        if reason == 'engine_busy':
-            # An older controller told OpenLess's "busy" twice for one press ('busy', then
-            # 'refused'): shown once. Two presses are two refusals (the capsule counts ×2).
-            other = 'refused' if kind == 'busy' else 'busy'
-            if now - self.engine_busy_at.get(other, float('-inf')) < ENGINE_BUSY_SAME:
-                self.engine_busy_at[other] = float('-inf')  # paired: the next one is a new press
-                paired = True
-            else:
-                self.engine_busy_at[kind] = now
         pen = value.get('pen') if isinstance(value.get('pen'), dict) else {}
         owner = value.get('owner') if isinstance(value.get('owner'), dict) else None
         model = pen.get('model')
@@ -983,8 +963,6 @@ class Core:
                 self.latch_reminder = True
             if self.instances.set_latched(rid, True):
                 self._emit_instances()
-        if paired:
-            return  # the same press, told twice: its latch is remembered, it is shown once
         self.emit('refusal', {'reason': reason, 'title': title, 'hint': hint, 'pen_label': pen_label,
                               'owner_label': owner_label, 'latched': latched, 'quiet': quiet,
                               'at': time.time(), 'model': model})
@@ -1204,8 +1182,6 @@ class Core:
         if code == 0:
             if last is not None:
                 self._log_key('vendor', '00')
-            if last == DRAG_KEY:
-                self.airmouse.end_drag()
             self.airmouse.wheel_release()  # a held volume key (78 / 79) was let go
             self.last_codes.pop(path, None)
             # A hold key being recorded may have no release code: its neutral report is it.
@@ -1967,9 +1943,6 @@ class Core:
         if self.pending_mode and self.controller.phase not in BUSY:
             value, _ = self.pending_mode
             self.set_mode(value, source='pending')
-
-    def destination(self, value, category='idea'):
-        return self.set_mode(value, category)
 
     def note_record(self, category='idea'):
         choice = self.set_mode('notes', category)

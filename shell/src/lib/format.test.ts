@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { bindingDetail, duration, longDuration, when } from './format';
+import { ago, bindingDetail, duration, longDuration, when } from './format';
 
 const at = (y: number, m: number, d: number, h = 9, min = 5) => new Date(y, m - 1, d, h, min).getTime();
 
@@ -62,5 +62,13 @@ describe('bindingDetail', () => {
   it('falls back to the code alone, or to 未绑定', () => {
     expect(bindingDetail(vendor('', '72'))).toBe('72');
     expect(bindingDetail(undefined)).toBe('未绑定');
+  });
+});
+
+describe('ago', () => {
+  it('never rounds up into the next unit (60 分钟前, 24 小时前)', () => {
+    const said = (s: number) => ago(0, s);
+    expect([44, 45, 119, 3599, 3600, 86399, 86400, 2 * 86400 - 1].map(said))
+      .toEqual(['刚刚', '1 分钟前', '1 分钟前', '59 分钟前', '1 小时前', '23 小时前', '1 天前', '1 天前']);
   });
 });

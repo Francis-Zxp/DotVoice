@@ -49,12 +49,6 @@ HOST = 'wss://openspeech.bytedance.com/api/v3/sauc/'
 # bigmodel: 双向流式, one answer per packet; bigmodel_nostream: 流式输入, text only at the end
 # (or every 15 s) but more accurate.
 ENDPOINTS = {'async': HOST + 'bigmodel_async', 'stream': HOST + 'bigmodel', 'nostream': HOST + 'bigmodel_nostream'}
-RESOURCES = {
-    'volc.seedasr.sauc.duration': '豆包流式语音识别模型 2.0 小时版',
-    'volc.seedasr.sauc.concurrent': '豆包流式语音识别模型 2.0 并发版',
-    'volc.bigasr.sauc.duration': '豆包流式语音识别模型 1.0 小时版',
-    'volc.bigasr.sauc.concurrent': '豆包流式语音识别模型 1.0 并发版',
-}
 DEFAULT_RESOURCE = 'volc.seedasr.sauc.duration'
 
 PROTOCOL_VERSION = 0b0001
@@ -71,10 +65,8 @@ NEG_WITH_SEQUENCE = 0b0011    # last packet, negative sequence number
 EVENT_FLAG = 0b0100           # newer protocol revisions add a 4-byte event number
 NO_SERIALIZATION = 0b0000
 JSON_SERIALIZATION = 0b0001
-NO_COMPRESSION = 0b0000
 GZIP = 0b0001
 
-SUCCESS = 20000000
 INVALID_PARAMETER = 45000001
 EMPTY_AUDIO = 45000002
 AUDIO_TIMEOUT = 45000081
@@ -325,7 +317,7 @@ class VolcSession(StreamSession):
                 self.client.corpus_worked()   # accepted with them: earlier closes were not about them
         text = response_text(frame.payload)
         if frame.last:
-            self.final(text or '')
+            self.final(self.last_partial if text is None else text)   # a last frame may carry no result
         elif text:
             self.partial(text)
 

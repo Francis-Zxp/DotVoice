@@ -811,10 +811,6 @@ class AirMouse:
         if released:
             self._notify_lock()
 
-    def end_drag(self):
-        """The ③ release report: nothing to do, a grab ends on the next ③ press."""
-        return False
-
     def _mute(self, vk, down, injected, now, pen=False):
         """Swallow the keystrokes the pen adds to a ③ long press (Shift+F5, a Win tap, a
         stray Enter-up) when that press grabs or puts down the button. The pen's F5 opens

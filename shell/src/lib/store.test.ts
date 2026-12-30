@@ -287,8 +287,10 @@ describe('core exit', () => {
     bus.call = (method: string) => Promise.resolve(method === 'snapshot' ? snap('idle') : NOTES);
     await connectCore();
     bus.handler!('state', { phase: 'recording', message: '' });
+    useStore.setState({ instances: [{ id: 'a', active: true } as never], tidepool: { recording: true } as never });
     bus.handler!('core_exit', { code: 1, restarting: false });
     expect(useStore.getState()).toMatchObject({ coreDown: '点声核心已退出', state: { phase: 'error', message: '点声核心已退出' } });
+    expect(useStore.getState()).toMatchObject({ instances: [{ id: 'a', active: false }], tidepool: { recording: false } });
     bus.handler!('ready', snap('idle'));
     expect(useStore.getState()).toMatchObject({ coreDown: null, state: { phase: 'idle' } });
     bus.handler!('fatal', '另一个点声核心正在运行');

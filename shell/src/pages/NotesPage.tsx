@@ -1,7 +1,7 @@
 import { AnimatePresence, motion, useIsPresent } from 'motion/react';
 import { Check, Copy, Inbox, NotebookPen, Pencil, Plus, Search, SearchX, Sparkles, Trash2, Unplug, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Empty, LiquidSurface, PageHeader, spring } from '../components/ui';
+import { Empty, LiquidSurface, PageHeader, spring, useHour } from '../components/ui';
 import { LENS } from '../lib/liquidGlass';
 import { describedModel, recordKey } from '../lib/devices';
 import { clock, dayKey, dayLabel, duration, fullDate, shortClock } from '../lib/format';
@@ -58,6 +58,7 @@ export function NotesPage({ open, onOpened }: { open?: string | null; onOpened?:
       .sort((a, b) => b.created - a.created);
   }, [notes, filter, query]);
 
+  const hour = useHour();
   const groups = useMemo(() => {
     const result: { key: string; label: string; items: Note[] }[] = [];
     for (const note of visible) {
@@ -67,7 +68,7 @@ export function NotesPage({ open, onOpened }: { open?: string | null; onOpened?:
       else result.push({ key, label: dayLabel(note.created), items: [note] });
     }
     return result;
-  }, [visible]);
+  }, [visible, hour]);
 
   // The note being edited stays open even when a tag change takes it out of the filter.
   const current = visible.find((n) => n.id === selectedId) ?? notes.find((n) => n.id === editingId) ?? visible[0] ?? null;
@@ -75,12 +76,14 @@ export function NotesPage({ open, onOpened }: { open?: string | null; onOpened?:
 
   async function remove(note: Note) {
     if (!(await act('delete_note', { identifier: note.id }))) return;
+    const unsaved = drafts.get(note.id);
     drafts.delete(note.id);
     await refresh();
     notify('已删除这条笔记', 'info', {
       label: '撤销',
       run: async () => {
         if (await act('restore_note', { identifier: note.id })) {
+          if (unsaved != null) drafts.set(note.id, unsaved);
           await refresh();
           setSelectedId(note.id);
         }

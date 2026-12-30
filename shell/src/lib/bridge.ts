@@ -79,7 +79,6 @@ export const shell = {
   hideMain: () => shellCommand('hide_main_window'),
   /** This page has drawn since its window woke (lib/rest). */
   viewDrawn: () => shellCommand('view_drawn'),
-  quit: () => shellCommand('quit_app'),
   /** 兼容管理员权限窗口: state, the switch (UAC + core connection), and a connection retry. */
   elevationStatus: () => shellCommand<ElevationStatus>('elevation_status'),
   elevationSet: (enabled: boolean) => shellCommand<{ restarting: boolean; connected?: boolean; warning?: string }>('elevation_set', { enabled }),

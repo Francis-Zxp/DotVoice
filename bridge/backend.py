@@ -19,6 +19,8 @@ import websocket
 from .openless_store import OpenLessStore
 
 # OpenLess quit, crashed or restarted (e.g. for an update) without closing the socket cleanly.
+POLL_WAIT = .02  # s: how long a look for an answer may hold up the controller
+SEND_WAIT = 5    # s: OpenLess may stop reading for a moment (a busy PC) before the recording is given up
 LOST = 'OpenLess 连接中断（可能已退出或重启）；不会重放本段音频'
 UNKNOWN_REPLY = 'OpenLess 返回了无法识别的数据，此版本可能需要更新协议适配'
 # OpenLess ended the recording itself: status done without a count. Its Esc-cancel works in any
@@ -211,7 +213,7 @@ class OpenLessBackend(VoiceBackend):
                     # right one for about a minute. Retrying meanwhile does not extend the lock.
                     raise RuntimeError("OpenLess 因配对码多次错误暂停了配对（约 1 分钟），稍后会自动重试")
                 raise RuntimeError("OpenLess 认证失败，请检查远程输入设置")
-            ws.settimeout(0.02)
+            ws.settimeout(POLL_WAIT)
             self.ws = ws
             self.reopen = False
             self.last_ping = time.monotonic()
@@ -254,11 +256,17 @@ class OpenLessBackend(VoiceBackend):
     def _send(self, kind):
         if not self.ws:
             raise RuntimeError("OpenLess 未连接")
-        self._write(json.dumps({"type": kind}))
+        # A cancel never waits for a peer that has stopped reading: the socket is dropped after it.
+        self._write(json.dumps({"type": kind}), wait=.02 if kind == "cancel" else SEND_WAIT)
 
-    def _write(self, data, **options):
+    def _write(self, data, wait=SEND_WAIT, **options):
+        ws = self.ws
         try:
-            self.ws.send(data, **options)
+            ws.settimeout(wait)
+            try:
+                ws.send(data, **options)
+            finally:
+                ws.settimeout(POLL_WAIT)
         except websocket.WebSocketTimeoutException:
             raise RuntimeError('OpenLess 没有及时接收数据（可能卡住）；不会重放本段音频') from None
         except (websocket.WebSocketException, OSError):
@@ -287,6 +295,10 @@ class OpenLessBackend(VoiceBackend):
             deadline = time.monotonic() + 9
             while time.monotonic() < deadline:
                 event = self.poll()
+                if self.revoked and (not event or event.get("type") != "started"):
+                    self._send("cancel")   # 取消 / 暂停 while OpenLess is still starting
+                    self._release()
+                    return
                 if not event:
                     continue
                 if event.get("type") == "started":

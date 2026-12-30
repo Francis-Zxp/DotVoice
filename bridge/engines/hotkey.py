@@ -906,10 +906,3 @@ def scan(processes=None, entries=None, exists=os.path.isfile, environ=None, wind
         found[profile_id] = {'installed': installed, 'running': running, 'version': version, 'path': path,
                              'supported': supported}
     return found
-
-
-def detect(**kwargs):
-    """Profile ids whose app is installed or running (and not known to be too old)."""
-    found = scan(**kwargs)
-    return [profile_id for profile_id, info in ((pid, found.get(pid)) for pid in PROFILES)
-            if info and (info['installed'] or info['running']) and info['supported'] is not False]

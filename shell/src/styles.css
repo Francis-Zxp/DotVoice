@@ -364,9 +364,6 @@ html.preview:not(.overlay)[data-theme="glass"] body {
   background: var(--tint); backdrop-filter: blur(20px) saturate(1.1);
   box-shadow: 0 3px 7px -2px rgb(12 18 32 / .18),
     0 14px 32px -10px rgb(12 18 32 / calc(.18 + var(--bg-busy, .3) * .1));
-  --lens-filter: blur(.6px) saturate(1.5);
-  --body-filter: blur(10px) saturate(1.05);
-  --body-filter-thick: blur(12px) saturate(1.05);
 }
 :root.overlay[data-theme^="glass"] .capsule .lg-spec { box-shadow: none; }
 :root.overlay[data-theme^="glass"] .capsule .lg-rim {
@@ -762,7 +759,6 @@ html.preview:not(.overlay)[data-theme="glass"] body {
 
   /* ── Type ── */
   .eyebrow { font-size: 12px; font-weight: 600; letter-spacing: .06em; color: var(--text-3); }
-  .title-xl { font-family: var(--font-display); font-size: 38px; line-height: 1.15; font-weight: 650; letter-spacing: -.01em; }
   .title-lg { font-family: var(--font-display); font-size: 26px; line-height: 1.2; font-weight: 700; letter-spacing: -.012em; }
   .title-md { font-size: 15px; font-weight: 650; letter-spacing: -.003em; }
   .title-sm { font-size: 14px; font-weight: 620; }
@@ -793,7 +789,6 @@ html.preview:not(.overlay)[data-theme="glass"] body {
   .info-btn:hover, .info-btn:focus-visible { color: var(--text); background: var(--field); }
 
   .stat-label { font-size: 12px; font-weight: 550; color: var(--text-faint); }
-  .stat-value { margin-top: 8px; font-family: var(--font-display); font-size: 34px; font-weight: 300; line-height: 1; letter-spacing: -.035em; white-space: nowrap; }
   .stat-unit { margin-left: 4px; font-family: var(--font); font-size: 13px; font-weight: 500; letter-spacing: 0; color: var(--text-faint); }
   .stat-sub { margin-top: 8px; font-size: 11.5px; color: var(--text-faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
@@ -1277,9 +1272,6 @@ html.preview:not(.overlay)[data-theme="glass"] body {
     --spec-base: rgb(255 255 255 / .34);
     --bevel-hi: .72; --bevel-lo: .05; --inner-glow: .55; --gloss: .2;
     --glow-a: .2;
-    --body-filter: blur(14px) saturate(1.9) brightness(1.04);
-    --body-filter-thick: blur(26px) saturate(1.8) brightness(1.05);
-    --lens-filter: blur(1.4px) saturate(1.9) brightness(1.06);
     --ring: 7px; --lens: 7;
     position: relative;
     overflow: hidden;
@@ -1305,9 +1297,6 @@ html.preview:not(.overlay)[data-theme="glass"] body {
       --edge-out: rgb(0 0 0 / .5);
       --spec-hi: rgb(255 255 255 / .62); --spec-soft: rgb(255 255 255 / .2); --spec-base: rgb(255 255 255 / .14);
       --bevel-hi: .26; --bevel-lo: .3; --inner-glow: .16; --gloss: .07; --glow-a: .32;
-      --body-filter: blur(14px) saturate(1.6) brightness(.9);
-      --body-filter-thick: blur(26px) saturate(1.5) brightness(.86);
-      --lens-filter: blur(1.4px) saturate(1.7) brightness(.96);
       background: linear-gradient(180deg, rgb(50 51 60 / .97), rgb(29 30 37 / .97));
     }
     html.overlay:not([data-theme="light"], [data-theme="glass-light"]) .capsule.view-note { --tint: rgb(20 20 26 / clamp(.5, calc(.52 + (var(--bg-l, .3) - .3) * .7 + var(--bg-busy, .3) * .4), .88)); }
@@ -1318,9 +1307,6 @@ html.preview:not(.overlay)[data-theme="glass"] body {
     --edge-out: rgb(0 0 0 / .5);
     --spec-hi: rgb(255 255 255 / .62); --spec-soft: rgb(255 255 255 / .2); --spec-base: rgb(255 255 255 / .14);
     --bevel-hi: .26; --bevel-lo: .3; --inner-glow: .16; --gloss: .07; --glow-a: .32;
-    --body-filter: blur(14px) saturate(1.6) brightness(.9);
-    --body-filter-thick: blur(26px) saturate(1.5) brightness(.86);
-    --lens-filter: blur(1.4px) saturate(1.7) brightness(.96);
     background: linear-gradient(180deg, rgb(50 51 60 / .97), rgb(29 30 37 / .97));
   }
   html.overlay[data-theme="dark"] .capsule.view-note, html.overlay[data-theme="glass"] .capsule.view-note { --tint: rgb(20 20 26 / clamp(.5, calc(.52 + (var(--bg-l, .3) - .3) * .7 + var(--bg-busy, .3) * .4), .88)); }
@@ -1331,7 +1317,7 @@ html.preview:not(.overlay)[data-theme="glass"] body {
   .capsule .lg-light, .capsule .lg-rim, .capsule .lg-spec { position: absolute; pointer-events: none; }
   .capsule .lg-glass { inset: 0; border-radius: inherit; overflow: hidden; }
   /* The copied scene is laid over the whole window and shifted (by transform only)
-     so it lines up with the screen; --body-filter / --lens-filter are baked into
+     so it lines up with the screen; the blur is baked into
      the pixels by the page, not applied here. */
   .capsule .lg-img {
     position: absolute; left: 0; top: 0; max-width: none; pointer-events: none; will-change: transform;

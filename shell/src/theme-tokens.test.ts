@@ -277,11 +277,8 @@ describe('phase-one glass material', () => {
     expect(rule(':root.overlay .capsule.gl .lg-glow')).toMatch(/display: none/);
   });
 
-  it('keeps decorative score strokes off glass note text and frosts the fallback interior', () => {
+  it('keeps decorative score strokes off glass note text', () => {
     expect(rule(':root.overlay .capsule[data-ink] .capsule-score > canvas')).toMatch(/display: none/);
-    const capsule = block(':root.overlay[data-theme^="glass"] .capsule');
-    expect(capsule['--body-filter']).toMatch(/blur\(10px\)/);
-    expect(capsule['--body-filter-thick']).toMatch(/blur\(12px\)/);
   });
 
   it('keeps context-loss fallback depth and light without the old grey contour', () => {

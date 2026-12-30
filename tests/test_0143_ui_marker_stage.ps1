@@ -112,6 +112,9 @@ try {
     Assert-True (Test-Path -LiteralPath (Join-Path $paths.Protected 'Temp') -PathType Container) 'Refresh did not create a new Temp directory.'
     Assert-True (@(Get-ChildItem -LiteralPath $parent -Force).Count -eq 1) 'Refresh retained a stage or backup.'
     Assert-True ((Get-DotVoicePin $paths.Protected).version -eq '0.14.3') 'Refreshed copy failed the real manifest/hash check.'
+} catch {
+    [Console]::Error.WriteLine(($_ | Out-String))  # the cleanup below may fail too, and hid this
+    throw
 } finally {
     Assert-FixturePath $fixture
     if (Test-Path -LiteralPath $fixture) {

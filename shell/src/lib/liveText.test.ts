@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { asSource, isAccurate, liveTextShown, nextLive, visibleLiveText } from './liveText';
+import { asSource, isAccurate, nextLive, visibleLiveText } from './liveText';
 
 describe('live text visibility', () => {
   it('shows words from the selected online recognizer', () => {
     for (const source of ['remote', 'cloud']) {
-      expect(liveTextShown(source)).toBe(true);
+      expect(isAccurate(source)).toBe(true);
       expect(visibleLiveText('在线的字', source)).toBe('在线的字');
     }
   });

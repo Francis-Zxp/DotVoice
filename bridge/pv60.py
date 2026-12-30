@@ -16,7 +16,6 @@ import time
 from .pv60_trace import stamp
 
 VID, PID, INTERFACE, USAGE_PAGE = 0x0611, 0x3001, 5, 0xFF00
-MICROPHONE_NAME = "Ai Pointer"
 KEEPALIVE_SECONDS = 0.2
 WARMUP_SECONDS = 1.0
 OPEN_DELAY_SECONDS = 0.08
@@ -104,10 +103,6 @@ def list_devices(hid_module=None):
         import hid as hid_module
     return [device for device in hid_module.enumerate(VID, PID)
             if matches_interface(device)]
-
-
-def available():
-    return len(list_devices()) == 1
 
 
 def open_transport():

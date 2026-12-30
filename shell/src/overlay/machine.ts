@@ -2,7 +2,7 @@
    `timer` + `token`; the component schedules them and echoes the token back.
    The satellite pill beside a session card has its own timer and token, so a refused
    press never touches the card of the pen that is recording. */
-import { asSource, liveTextShown, nextLive } from '../lib/liveText';
+import { asSource, isAccurate, nextLive } from '../lib/liveText';
 import type { LiveSource, MicState, Mode, Phase, Snapshot, Tool } from '../lib/types';
 
 export type View = 'hidden' | 'chip' | 'live' | 'note';
@@ -88,7 +88,6 @@ export interface Model {
 
 export type Event =
   | { type: 'config'; enabled: boolean; onSwitch: boolean; linger: number }
-  | { type: 'init'; mode: Mode; pending: Mode | null; armed: boolean; phase: Phase; tool: Tool }
   | { type: 'snapshot'; snapshot: Pick<Snapshot, 'destination' | 'pending_mode' | 'armed' | 'state' | 'tool' | 'live_text' | 'live_source'> & Partial<Pick<Snapshot, 'instances'>>;
       seen: { mode: boolean; state: boolean; tool: boolean; partial: boolean; pens?: boolean }; at: number }
   | { type: 'mode'; value: Mode; pending: Mode | null; armed: boolean; source: string; tool?: Tool }
@@ -129,7 +128,7 @@ export const ENVELOPE_POINTS = 600;
    the user trusts (lib/liveText). '' while live = the waveform-only listening state. */
 export function shownText(model: Model): string {
   if (model.final) return model.text;
-  return model.text && liveTextShown(model.source) ? model.text : '';
+  return model.text && isAccurate(model.source) ? model.text : '';
 }
 
 const BUSY: Phase[] = ['starting', 'recording', 'processing'];
@@ -214,8 +213,6 @@ export function reduce(model: Model, event: Event): Model {
       return !model.enabled && isBusy(model.phase) && !model.done && !model.dismissed
         ? still({ ...next, view: model.sessionMode === 'notes' ? 'note' : 'live' }) : next;
     }
-    case 'init':
-      return { ...model, mode: event.mode, pending: event.pending, armed: event.armed, phase: event.phase, tool: event.tool };
     case 'snapshot': {
       const { snapshot: s, seen, at } = event;
       let next = { ...model, mode: seen.mode ? model.mode : s.destination, pending: seen.mode ? model.pending : s.pending_mode,

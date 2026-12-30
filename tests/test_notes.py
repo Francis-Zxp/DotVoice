@@ -40,6 +40,7 @@ class NotesTests(unittest.TestCase):
         sent = []
         class Socket:
             def send(self, value): sent.append(json.loads(value))
+            def settimeout(self, timeout): pass
         backend = OpenLessBackend()
         backend.ws = Socket()
         backend.poll = lambda: {'type':'started', 'sessionId':'a'*32}
